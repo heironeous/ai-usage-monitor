@@ -1,0 +1,58 @@
+# AI Usage Monitor
+
+A lightweight, pure-Rust cross-platform (Windows & Linux) system tray agent and transparent always-on-top HUD overlay for monitoring your subscription usage limits across:
+
+- **Google Antigravity** (5-hour & weekly pools across Gemini and 3rd-party partner models)
+- **Anthropic Claude** (hourly, 5-hour session, weekly all-models, weekly Sonnet/Opus, and extra usage)
+- **OpenAI ChatGPT / Codex** (hourly, 5-hour, weekly limits, additional model limits, code review, and credits)
+
+## Features
+
+- **Dynamic System Tray Agent**: Runs quietly in the background with a **live-rendered tray icon** whose 3 horizontal bars reflect real-time remaining capacity for Antigravity, Claude, and ChatGPT (turning amber/red when low), a multi-line tooltip with countdowns, single-instance guard (re-launching focuses the existing overlay), and quick tray menu (Show/Hide Overlay, Compact HUD, Click-Through, Force Refresh, Settings, Quit).
+- **Transparent Always-on-Top Overlay**: Frameless translucent dark-glass window resizable from any edge or corner, draggable header (**double-click** to toggle Compact HUD ↔ Expanded, **scroll wheel** over header to adjust opacity), auto-fitted Compact HUD showing all providers at once, and **Click-Through** (mouse passthrough) mode.
+- **Burn-Rate Pacing Indicators & Low-Quota Alerts**: Every active usage bar renders a white pacing tick showing elapsed window time so you can see at a glance if you're ahead of or behind steady burn pace (hover any bar for detailed pacing buffer & local reset time). Configurable low-quota alert threshold highlights cards and the tray icon border.
+- **Instant Startup Cache + Configurable Auto-Refresh**: Persists last known limits (`cache.json`) so the overlay displays immediately on launch and survives transient rate limits. Defaults to polling every 60s (configurable 15s–1h), with global Force Refresh (`↻` / `F5` / `Ctrl+R`) and per-provider refresh buttons.
+- **Launch on System Startup**: Built-in cross-platform autostart toggle in Settings (Windows Registry `HKCU\...\Run` and Linux `~/.config/autostart/`).
+- **Auto-Detect Local CLI Sessions + Browser OAuth Fallback**:
+  - **Antigravity**: Automatically queries `agy usage --json`. If not signed in, offers a one-click browser sign-in (`agy login`).
+  - **Claude**: Auto-detects Claude Code CLI credentials (`~/.claude/.credentials.json` or `$CLAUDE_CONFIG_DIR`). If none exist, launches Claude's OAuth 2.0 + PKCE flow in your browser and exchanges the callback code automatically, with automatic token refresh.
+  - **ChatGPT**: Auto-detects Codex CLI credentials (`~/.codex/auth.json` or `$CODEX_HOME/auth.json`). If none exist, spins up a temporary local OAuth callback listener (`localhost:1455/auth/callback`) and opens ChatGPT's OAuth 2.0 + PKCE login in your browser, with automatic token refresh.
+- **Demo Preview Mode**: Toggleable in Settings to preview the overlay layout with sample limits before connecting all three accounts.
+
+## Building & Running
+
+### Windows
+```powershell
+cargo run --release
+```
+
+### Linux
+Install GTK / AppIndicator development headers required by `tray-icon` on Linux:
+
+**Debian / Ubuntu:**
+```bash
+sudo apt install libgtk-3-dev libayatana-appindicator3-dev libxdo-dev pkg-config
+cargo run --release
+```
+
+**Fedora:**
+```bash
+sudo dnf install gtk3-devel libappindicator-gtk3-devel pkg-config
+cargo run --release
+```
+
+> **Linux Transparency Note:** Transparent frameless overlays work best on a composited X11 desktop or a Wayland compositor supporting layer/transparency hints.
+
+## Configuration
+
+Settings are automatically persisted to your OS config directory:
+- **Windows:** `%APPDATA%\ai-usage-monitor\ai-usage-monitor\config\config.toml`
+- **Linux:** `~/.config/ai-usage-monitor/config.toml`
+
+App-obtained OAuth tokens (when not using existing CLI sessions) are saved locally in `credentials.json` inside the same config directory (with `0600` permissions on Linux) and are never sent anywhere except their official provider endpoints.
+
+## Running Tests
+
+```bash
+cargo test
+```

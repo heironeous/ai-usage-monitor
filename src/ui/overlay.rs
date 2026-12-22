@@ -1,0 +1,968 @@
+use crate::history::{UsageHistory, UsageSample};
+use crate::models::{
+    read_dashboard_snapshot, ProviderId, ProviderSnapshot, ProviderStatus, StackStr, UsageBucket,
+    WindowKind,
+};
+use crate::poller::PollerCommand;
+use crate::ui::icons;
+use crate::ui::{
+    provider_accent_color, remaining_bar_color, theme_palette, ThemePalette, UsageMonitorApp,
+};
+use chrono::{DateTime, Local, Utc};
+use egui::{pos2, vec2, Color32, CornerRadius, Rect, Sense, Stroke};
+use std::fmt::Write as _;
+
+pub fn render(app: &mut UsageMonitorApp, _ctx: &egui::Context, ui: &mut egui::Ui) {
+    // O(1) Arc clone — zero deep cloning of provider buckets or usage history per frame.
+    let snapshot_state = read_dashboard_snapshot(&app.state);
+
+    let now = Utc::now();
+    let now_local = Local::now();
+    let palette = theme_palette(app.config.theme);
+    let low_threshold = app.config.low_quota_threshold_percent as f64;
+    let stale_after_secs = (app.config.refresh_interval_secs.saturating_mul(2)).max(150) as i64;
+    let show_sparklines = app.config.show_sparklines;
+    let mut sign_in_requested: Option<ProviderId> = None;
+    let mut refresh_provider_requested: Option<ProviderId> = None;
+
+    let best_headroom = if app.config.show_best_headroom {
+        snapshot_state.best_headroom_provider()
+    } else {
+        None
+    };
+
+    let avail = ui.available_rect_before_wrap();
+    let footer_h = if app.config.compact_mode {
+        26.0_f32
+    } else if best_headroom.is_some() {
+        54.0_f32
+    } else {
+        34.0_f32
+    };
+    let body_rect = Rect::from_min_max(
+        avail.min,
+        pos2(avail.max.x, (avail.max.y - footer_h).max(avail.min.y + 40.0)),
+    );
+    let footer_rect = Rect::from_min_max(pos2(avail.min.x, body_rect.max.y + 2.0), avail.max);
+
+    ui.scope_builder(egui::UiBuilder::new().max_rect(body_rect), |ui| {
+        ui.set_clip_rect(body_rect);
+        egui::ScrollArea::vertical()
+            .id_salt("overlay_cards_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let mut shown_any = false;
+                for provider_snap in &snapshot_state.providers {
+                    if matches!(provider_snap.status, ProviderStatus::Disabled) {
+                        continue;
+                    }
+                    shown_any = true;
+                    if app.config.compact_mode {
+                        render_compact_card(
+                            ui,
+                            provider_snap,
+                            &snapshot_state.history,
+                            now,
+                            now_local,
+                            low_threshold,
+                            palette,
+                            &mut sign_in_requested,
+                        );
+                    } else {
+                        render_expanded_card(
+                            ui,
+                            provider_snap,
+                            &snapshot_state.history,
+                            now,
+                            now_local,
+                            low_threshold,
+                            stale_after_secs,
+                            show_sparklines,
+                            palette,
+                            &mut sign_in_requested,
+                            &mut refresh_provider_requested,
+                        );
+                    }
+                    ui.add_space(if app.config.compact_mode { 5.0 } else { 8.0 });
+                }
+
+                if !shown_any {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(20.0);
+                        ui.label(
+                            egui::RichText::new("All providers are disabled in Settings.")
+                                .size(12.0)
+                                .color(palette.text_muted),
+                        );
+                    });
+                }
+            });
+    });
+
+    if let Some(pid) = sign_in_requested {
+        app.open_auth_for(pid);
+    }
+    if let Some(pid) = refresh_provider_requested {
+        let _ = app.poller_tx.send(PollerCommand::RefreshProvider(pid));
+    }
+
+    // Pinned footer region (always stays cleanly above the bottom rounded border)
+    ui.scope_builder(egui::UiBuilder::new().max_rect(footer_rect), |ui| {
+        ui.set_clip_rect(footer_rect);
+
+        // Optional "Best headroom" quick recommendation bar in expanded mode
+        if !app.config.compact_mode {
+            if let Some((best_pid, best_rem)) = best_headroom {
+                let accent = provider_accent_color(best_pid);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Most headroom")
+                            .size(10.0)
+                            .color(palette.text_muted),
+                    );
+                    badge(
+                        ui,
+                        &format!("{} · {:.0}%", best_pid.display_name(), best_rem),
+                        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 36),
+                        accent,
+                    );
+                });
+                ui.add_space(3.0);
+            }
+        }
+
+        // Subtle hairline refresh-cycle progress bar above footer
+        draw_refresh_progress_hairline(
+            ui,
+            snapshot_state.last_refresh,
+            snapshot_state.next_refresh_at,
+            now,
+            snapshot_state.is_refreshing,
+            palette,
+        );
+        ui.add_space(3.0);
+
+        // Bottom status & refresh footer (stack-formatted: zero heap String allocations per frame)
+        ui.horizontal(|ui| {
+            let mut status_buf = StackStr::<64>::new();
+            if app.config.click_through {
+                let _ = status_buf.write_str("Click-through active · tray to disable");
+            } else {
+                match snapshot_state.last_refresh {
+                    Some(ts) => {
+                        let ago = now.signed_duration_since(ts).num_seconds().max(0);
+                        if ago < 5 {
+                            let _ = status_buf.write_str("Just now");
+                        } else if ago < 60 {
+                            let _ = write!(status_buf, "{ago}s ago");
+                        } else {
+                            let _ = write!(status_buf, "{}m ago", ago / 60);
+                        }
+                    }
+                    None => {
+                        let _ = status_buf.write_str("Loading…");
+                    }
+                }
+                if let Some(next) = snapshot_state.next_refresh_at {
+                    let rem = next.signed_duration_since(now).num_seconds().max(0);
+                    if rem >= 60 {
+                        let _ = write!(status_buf, " · next {}m {:02}s", rem / 60, rem % 60);
+                    } else {
+                        let _ = write!(status_buf, " · next {rem}s");
+                    }
+                }
+            }
+
+            ui.label(
+                egui::RichText::new(status_buf.as_str())
+                    .size(10.0)
+                    .color(palette.text_muted),
+            );
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if !app.config.compact_mode {
+                    let refresh_btn = egui::Button::new(
+                        egui::RichText::new(if snapshot_state.is_refreshing {
+                            "Refreshing…"
+                        } else {
+                            "Refresh"
+                        })
+                        .size(10.0)
+                        .color(palette.text_primary),
+                    )
+                    .fill(Color32::from_rgba_unmultiplied(
+                        palette.card_rgb.0,
+                        palette.card_rgb.1,
+                        palette.card_rgb.2,
+                        195,
+                    ))
+                    .stroke(Stroke::new(
+                        0.8_f32,
+                        Color32::from_rgba_unmultiplied(
+                            palette.border_rgb.0,
+                            palette.border_rgb.1,
+                            palette.border_rgb.2,
+                            70,
+                        ),
+                    ))
+                    .corner_radius(CornerRadius::same(6));
+
+                    if ui
+                        .add_enabled(!snapshot_state.is_refreshing, refresh_btn)
+                        .clicked()
+                    {
+                        let _ = app.poller_tx.send(PollerCommand::ForceRefresh);
+                    }
+                }
+            });
+        });
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_compact_card(
+    ui: &mut egui::Ui,
+    snap: &ProviderSnapshot,
+    history: &UsageHistory,
+    now: DateTime<Utc>,
+    now_local: DateTime<Local>,
+    low_threshold: f64,
+    palette: ThemePalette,
+    sign_in_requested: &mut Option<ProviderId>,
+) {
+    let accent = provider_accent_color(snap.provider);
+    let is_low = snap
+        .min_remaining_percent()
+        .map(|m| m <= low_threshold)
+        .unwrap_or(false);
+    let border_col = if is_low {
+        Color32::from_rgba_unmultiplied(248, 113, 113, 185)
+    } else {
+        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 60)
+    };
+    let card_frame = egui::Frame::NONE
+        .fill(Color32::from_rgba_unmultiplied(
+            palette.card_rgb.0,
+            palette.card_rgb.1,
+            palette.card_rgb.2,
+            135,
+        ))
+        .corner_radius(CornerRadius::same(9))
+        .stroke(Stroke::new(1.0_f32, border_col))
+        .inner_margin(egui::Margin::symmetric(8, 5));
+
+    let resp = card_frame.show(ui, |ui| {
+        ui.horizontal(|ui| {
+            icons::paint_provider_emblem(ui, snap.provider, 15.0, accent);
+
+            ui.label(
+                egui::RichText::new(snap.provider.display_name())
+                    .size(11.5)
+                    .strong()
+                    .color(palette.text_primary),
+            );
+
+            if is_low {
+                badge(
+                    ui,
+                    "LOW",
+                    Color32::from_rgba_unmultiplied(239, 68, 68, 58),
+                    Color32::from_rgb(252, 165, 165),
+                );
+            }
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                match &snap.status {
+                    ProviderStatus::AuthRequired(reason) => {
+                        let btn = egui::Button::new(
+                            egui::RichText::new("Sign in")
+                                .size(9.5)
+                                .color(Color32::from_rgb(15, 23, 42))
+                                .strong(),
+                        )
+                        .fill(accent)
+                        .corner_radius(CornerRadius::same(5));
+                        if ui.add(btn).on_hover_text(reason).clicked() {
+                            *sign_in_requested = Some(snap.provider);
+                        }
+                    }
+                    ProviderStatus::Error(err) => {
+                        badge(
+                            ui,
+                            "ERR",
+                            Color32::from_rgba_unmultiplied(239, 68, 68, 50),
+                            Color32::from_rgb(252, 165, 165),
+                        )
+                        .on_hover_text(err);
+                    }
+                    ProviderStatus::Refreshing => {
+                        ui.label(
+                            egui::RichText::new("…")
+                                .size(10.5)
+                                .color(palette.text_muted),
+                        );
+                    }
+                    _ => {}
+                }
+            });
+        });
+
+        if !snap.buckets.is_empty() {
+            ui.add_space(3.0);
+            for bucket in snap.buckets.iter().take(2) {
+                render_compact_bucket_row(
+                    ui,
+                    snap.provider,
+                    bucket,
+                    history,
+                    now,
+                    now_local,
+                    palette,
+                );
+            }
+        }
+    });
+
+    icons::paint_top_specular_sheen(ui.painter(), resp.response.rect, 9.0, 26);
+}
+
+fn render_compact_bucket_row(
+    ui: &mut egui::Ui,
+    provider: ProviderId,
+    bucket: &UsageBucket,
+    history: &UsageHistory,
+    now: DateTime<Utc>,
+    now_local: DateTime<Local>,
+    palette: ThemePalette,
+) {
+    let rem = bucket.remaining_percent;
+    let bar_col = remaining_bar_color(rem);
+    let pace_mark = bucket.time_remaining_percent(now);
+    let (win_bg, win_fg) = window_pill_colors(&bucket.window);
+
+    let row_resp = ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        window_pill(ui, bucket.window.short_label(), win_bg, win_fg);
+
+        let bar_width = (ui.available_width() - 94.0).max(52.0);
+        draw_usage_bar(ui, bar_width, 6.5, rem, pace_mark, bar_col);
+
+        let mut pct_buf = StackStr::<8>::new();
+        let _ = write!(pct_buf, "{:>3.0}%", rem);
+        ui.label(
+            egui::RichText::new(pct_buf.as_str())
+                .size(10.5)
+                .monospace()
+                .strong()
+                .color(bar_col),
+        );
+
+        let cd_buf = bucket.countdown_stack(now);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(
+                egui::RichText::new(cd_buf.as_str())
+                    .size(9.5)
+                    .monospace()
+                    .color(palette.text_muted),
+            );
+        });
+    });
+
+    // Lazy tooltip: zero String allocations or forecast computation unless actually hovered.
+    row_resp.response.on_hover_ui(|ui| {
+        let forecast = history.forecast(provider, bucket, now);
+        ui.label(bucket_hover_tooltip(bucket, now, now_local, forecast.as_ref()));
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_expanded_card(
+    ui: &mut egui::Ui,
+    snap: &ProviderSnapshot,
+    history: &UsageHistory,
+    now: DateTime<Utc>,
+    now_local: DateTime<Local>,
+    low_threshold: f64,
+    stale_after_secs: i64,
+    show_sparklines: bool,
+    palette: ThemePalette,
+    sign_in_requested: &mut Option<ProviderId>,
+    refresh_provider_requested: &mut Option<ProviderId>,
+) {
+    let accent = provider_accent_color(snap.provider);
+    let is_low = snap
+        .min_remaining_percent()
+        .map(|m| m <= low_threshold)
+        .unwrap_or(false);
+    let is_stale = snap
+        .last_updated
+        .map(|ts| now.signed_duration_since(ts).num_seconds() > stale_after_secs)
+        .unwrap_or(false);
+    let border_col = if is_low {
+        Color32::from_rgba_unmultiplied(248, 113, 113, 185)
+    } else {
+        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 68)
+    };
+    let card_frame = egui::Frame::NONE
+        .fill(Color32::from_rgba_unmultiplied(
+            palette.card_rgb.0,
+            palette.card_rgb.1,
+            palette.card_rgb.2,
+            152,
+        ))
+        .corner_radius(CornerRadius::same(11))
+        .stroke(Stroke::new(1.0_f32, border_col))
+        .inner_margin(egui::Margin::same(11));
+
+    let resp = card_frame.show(ui, |ui| {
+        // Card Header
+        ui.horizontal(|ui| {
+            icons::paint_provider_emblem(ui, snap.provider, 18.0, accent);
+
+            ui.label(
+                egui::RichText::new(snap.provider.display_name())
+                    .size(13.0)
+                    .strong()
+                    .color(palette.text_primary),
+            );
+
+            if let Some(plan) = &snap.plan_name {
+                badge(
+                    ui,
+                    plan,
+                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 34),
+                    accent,
+                );
+            }
+
+            if is_low {
+                badge(
+                    ui,
+                    "LOW",
+                    Color32::from_rgba_unmultiplied(239, 68, 68, 60),
+                    Color32::from_rgb(252, 165, 165),
+                );
+            }
+
+            if is_stale {
+                badge(
+                    ui,
+                    "stale",
+                    Color32::from_rgba_unmultiplied(245, 158, 11, 45),
+                    Color32::from_rgb(252, 211, 77),
+                );
+            }
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let single_btn = egui::Button::new(
+                    egui::RichText::new("↻")
+                        .size(10.0)
+                        .color(palette.text_muted),
+                )
+                .fill(Color32::from_rgba_unmultiplied(148, 163, 184, 24))
+                .corner_radius(CornerRadius::same(5))
+                .min_size(vec2(18.0, 16.0));
+                if ui
+                    .add(single_btn)
+                    .on_hover_text(format!("Refresh {} only", snap.provider.display_name()))
+                    .clicked()
+                {
+                    *refresh_provider_requested = Some(snap.provider);
+                }
+
+                if let Some(source) = &snap.auth_source {
+                    badge(
+                        ui,
+                        source.short_badge(),
+                        Color32::from_rgba_unmultiplied(148, 163, 184, 28),
+                        palette.text_muted,
+                    )
+                    .on_hover_ui(|ui| {
+                        let tip = match (&snap.account_label, snap.last_updated) {
+                            (Some(acct), Some(ts)) => format!(
+                                "{acct} · updated {}",
+                                ts.with_timezone(&Local).format("%H:%M:%S")
+                            ),
+                            (Some(acct), None) => acct.clone(),
+                            (None, Some(ts)) => {
+                                format!("Updated {}", ts.with_timezone(&Local).format("%H:%M:%S"))
+                            }
+                            (None, None) => "Connected".to_string(),
+                        };
+                        ui.label(tip);
+                    });
+                }
+            });
+        });
+
+        ui.add_space(7.0);
+
+        // Card Body
+        match &snap.status {
+            ProviderStatus::AuthRequired(reason) => {
+                ui.label(
+                    egui::RichText::new(reason)
+                        .size(11.0)
+                        .color(palette.text_muted),
+                );
+                ui.add_space(7.0);
+                let btn = egui::Button::new(
+                    egui::RichText::new(format!("Sign in to {} →", snap.provider.display_name()))
+                        .size(11.5)
+                        .strong()
+                        .color(Color32::from_rgb(12, 18, 30)),
+                )
+                .fill(accent)
+                .corner_radius(CornerRadius::same(7));
+                if ui.add(btn).clicked() {
+                    *sign_in_requested = Some(snap.provider);
+                }
+            }
+            ProviderStatus::Refreshing if snap.buckets.is_empty() => {
+                ui.label(
+                    egui::RichText::new("Detecting session & loading limits…")
+                        .size(11.0)
+                        .color(palette.text_muted),
+                );
+            }
+            ProviderStatus::Error(err) if snap.buckets.is_empty() => {
+                ui.label(
+                    egui::RichText::new(err)
+                        .size(11.0)
+                        .color(Color32::from_rgb(252, 165, 165)),
+                );
+                ui.add_space(4.0);
+                if ui.small_button("Authenticate / Configure").clicked() {
+                    *sign_in_requested = Some(snap.provider);
+                }
+            }
+            _ => {
+                if snap.buckets.is_empty() {
+                    ui.label(
+                        egui::RichText::new("Connected — no active quota buckets reported.")
+                            .size(11.0)
+                            .color(palette.text_muted),
+                    );
+                } else {
+                    for (idx, bucket) in snap.buckets.iter().enumerate() {
+                        if idx > 0 {
+                            ui.add_space(7.0);
+                        }
+                        render_expanded_bucket(
+                            ui,
+                            snap.provider,
+                            bucket,
+                            history,
+                            now,
+                            now_local,
+                            show_sparklines,
+                            palette,
+                        );
+                    }
+                }
+
+                if let Some(credits) = &snap.credits {
+                    ui.add_space(7.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!("{}:", credits.label))
+                                .size(10.5)
+                                .color(palette.text_muted),
+                        );
+                        ui.label(
+                            egui::RichText::new(&credits.detail)
+                                .size(10.5)
+                                .strong()
+                                .color(palette.text_primary),
+                        );
+                    });
+                }
+
+                if let Some(err) = &snap.last_error {
+                    ui.add_space(5.0);
+                    ui.label(
+                        egui::RichText::new(format!("⚠ {err}"))
+                            .size(10.0)
+                            .color(Color32::from_rgb(251, 191, 36)),
+                    );
+                }
+            }
+        }
+    });
+
+    // Subtle glass specular top rim on each card
+    icons::paint_top_specular_sheen(ui.painter(), resp.response.rect, 11.0, 30);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_expanded_bucket(
+    ui: &mut egui::Ui,
+    provider: ProviderId,
+    bucket: &UsageBucket,
+    history: &UsageHistory,
+    now: DateTime<Utc>,
+    now_local: DateTime<Local>,
+    show_sparklines: bool,
+    palette: ThemePalette,
+) {
+    let rem = bucket.remaining_percent;
+    let bar_col = remaining_bar_color(rem);
+    let samples = history.samples_for(provider, &bucket.label);
+    let forecast = if show_sparklines {
+        history.forecast(provider, bucket, now)
+    } else {
+        None
+    };
+    let (win_bg, win_fg) = window_pill_colors(&bucket.window);
+
+    ui.horizontal(|ui| {
+        window_pill(ui, bucket.window.short_label(), win_bg, win_fg);
+        ui.label(
+            egui::RichText::new(&bucket.label)
+                .size(11.5)
+                .color(palette.text_primary),
+        );
+
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let mut pct_buf = StackStr::<8>::new();
+            let _ = write!(pct_buf, "{:.0}%", rem);
+            ui.label(
+                egui::RichText::new(pct_buf.as_str())
+                    .size(12.0)
+                    .monospace()
+                    .strong()
+                    .color(bar_col),
+            );
+            if show_sparklines && samples.len() >= 2 {
+                let sample_count = samples.len();
+                draw_sparkline(ui, 46.0, 14.0, samples, bar_col).on_hover_ui(|ui| {
+                    ui.label(format!("Recent trend ({sample_count} samples)"));
+                });
+            }
+        });
+    });
+
+    ui.add_space(3.0);
+    let full_w = ui.available_width();
+    let pace_mark = bucket.time_remaining_percent(now);
+    let bar_resp = draw_usage_bar(ui, full_w, 8.0, rem, pace_mark, bar_col);
+    bar_resp.on_hover_ui(|ui| {
+        let fc = forecast
+            .clone()
+            .or_else(|| history.forecast(provider, bucket, now));
+        ui.label(bucket_hover_tooltip(bucket, now, now_local, fc.as_ref()));
+    });
+    ui.add_space(3.0);
+
+    ui.horizontal(|ui| {
+        let countdown = bucket.countdown_text(now);
+        let reset_text = match bucket.reset_local_text_at(now_local) {
+            Some(local_str) if !bucket.window_inactive => {
+                format!("Resets in {countdown} · {local_str}")
+            }
+            Some(local_str) => local_str,
+            None => format!("Reset: {countdown}"),
+        };
+        ui.label(
+            egui::RichText::new(reset_text)
+                .size(10.0)
+                .color(palette.text_muted),
+        );
+
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let mut used_buf = StackStr::<16>::new();
+            let _ = write!(used_buf, "{:.0}% used", bucket.used_percent);
+            ui.label(
+                egui::RichText::new(used_buf.as_str())
+                    .size(9.5)
+                    .monospace()
+                    .color(Color32::from_rgb(100, 116, 139)),
+            );
+        });
+    });
+
+    if show_sparklines {
+        if let Some(fc) = forecast {
+            let fc_col = if fc.is_warning() {
+                Color32::from_rgb(251, 191, 36)
+            } else {
+                Color32::from_rgb(125, 211, 252)
+            };
+            ui.label(egui::RichText::new(fc.short_text()).size(9.5).color(fc_col));
+        }
+    }
+}
+
+/// Signature glass HUD progress gauge with recessed track, subtle quarter dividers,
+/// glossy top highlight, luminous fill tip, and high-contrast pacing tick.
+fn draw_usage_bar(
+    ui: &mut egui::Ui,
+    width: f32,
+    height: f32,
+    remaining_percent: f64,
+    pacing_time_remaining_percent: Option<f64>,
+    fill_color: Color32,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    let radius = CornerRadius::same((height / 2.0).round() as u8);
+    let painter = ui.painter();
+
+    // Recessed dark glass track with subtle rim
+    painter.rect(
+        rect,
+        radius,
+        Color32::from_rgba_unmultiplied(8, 12, 22, 215),
+        Stroke::new(0.6_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 20)),
+        egui::StrokeKind::Inside,
+    );
+
+    // Subtle 25% / 50% / 75% spatial reference hairlines inside track
+    let tick_col = Color32::from_rgba_unmultiplied(255, 255, 255, 16);
+    for q in [0.25_f32, 0.50, 0.75] {
+        let qx = rect.left() + rect.width() * q;
+        painter.line_segment(
+            [pos2(qx, rect.top() + 1.5), pos2(qx, rect.bottom() - 1.5)],
+            Stroke::new(0.75_f32, tick_col),
+        );
+    }
+
+    // Remaining capacity fill with glossy top sheen & bright tip
+    let frac = (remaining_percent / 100.0).clamp(0.0, 1.0) as f32;
+    if frac > 0.005 {
+        let fill_w = (rect.width() * frac).max(height).min(rect.width());
+        let filled = Rect::from_min_size(rect.min, vec2(fill_w, rect.height()));
+        painter.rect_filled(filled, radius, fill_color);
+
+        // Top-half translucent specular highlight for layered glass depth
+        let sheen = Rect::from_min_size(
+            pos2(filled.left() + 1.0, filled.top() + 0.5),
+            vec2((filled.width() - 2.0).max(0.0), (filled.height() * 0.44).max(1.0)),
+        );
+        if sheen.width() > 2.0 {
+            painter.rect_filled(
+                sheen,
+                CornerRadius::same((sheen.height() / 2.0).round() as u8),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 52),
+            );
+        }
+
+        // Subtle luminous end-cap accent when partially filled
+        if frac > 0.04 && frac < 0.98 {
+            let tip_c = pos2(filled.right() - height * 0.45, filled.center().y);
+            painter.circle_filled(
+                tip_c,
+                (height * 0.28).max(1.4),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 110),
+            );
+        }
+    }
+
+    // High-contrast steady-burn pacing tick (dark casing + bright white hairline)
+    if let Some(time_rem) = pacing_time_remaining_percent {
+        let t_frac = (time_rem / 100.0).clamp(0.02, 0.98) as f32;
+        let x = rect.left() + rect.width() * t_frac;
+        painter.line_segment(
+            [pos2(x, rect.top() - 1.2), pos2(x, rect.bottom() + 1.2)],
+            Stroke::new(3.0_f32, Color32::from_rgba_unmultiplied(8, 12, 22, 185)),
+        );
+        painter.line_segment(
+            [pos2(x, rect.top() - 1.0), pos2(x, rect.bottom() + 1.0)],
+            Stroke::new(1.4_f32, Color32::from_rgba_unmultiplied(248, 250, 252, 225)),
+        );
+    }
+
+    resp
+}
+
+/// Draw a sleek filled-area sparkline in ONE batched GPU mesh (instead of N polygon allocations).
+fn draw_sparkline(
+    ui: &mut egui::Ui,
+    width: f32,
+    height: f32,
+    samples: &[UsageSample],
+    stroke_color: Color32,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    let n = samples.len();
+    if n < 2 {
+        return resp;
+    }
+    let painter = ui.painter();
+    let step_x = rect.width() / (n - 1) as f32;
+    let stroke = Stroke::new(
+        1.35_f32,
+        Color32::from_rgba_unmultiplied(stroke_color.r(), stroke_color.g(), stroke_color.b(), 215),
+    );
+    let area_fill =
+        Color32::from_rgba_unmultiplied(stroke_color.r(), stroke_color.g(), stroke_color.b(), 34);
+
+    // Single pre-allocated triangle strip mesh for the entire translucent area fill
+    let mut mesh = egui::Mesh::default();
+    mesh.vertices.reserve(n * 2);
+    mesh.indices.reserve((n - 1) * 6);
+
+    let mut prev: Option<egui::Pos2> = None;
+    for (i, s) in samples.iter().enumerate() {
+        let x = rect.left() + step_x * (i as f32);
+        let frac = (s.remaining_percent / 100.0).clamp(0.0, 1.0);
+        let top_pt = pos2(x, rect.bottom() - (rect.height() - 2.0) * frac - 1.0);
+        let bot_pt = pos2(x, rect.bottom());
+
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: top_pt,
+            uv: egui::epaint::WHITE_UV,
+            color: area_fill,
+        });
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: bot_pt,
+            uv: egui::epaint::WHITE_UV,
+            color: Color32::TRANSPARENT,
+        });
+
+        if i > 0 {
+            let base = ((i - 1) * 2) as u32;
+            mesh.indices
+                .extend_from_slice(&[base, base + 2, base + 1, base + 1, base + 2, base + 3]);
+        }
+
+        if let Some(p0) = prev {
+            painter.line_segment([p0, top_pt], stroke);
+        }
+        prev = Some(top_pt);
+    }
+
+    painter.add(egui::Shape::mesh(mesh));
+
+    if let Some(last) = prev {
+        painter.circle_filled(
+            last,
+            3.2,
+            Color32::from_rgba_unmultiplied(stroke_color.r(), stroke_color.g(), stroke_color.b(), 65),
+        );
+        painter.circle_filled(last, 1.7, stroke_color);
+    }
+    resp
+}
+
+/// Razor-thin auto-refresh countdown hairline above the footer.
+fn draw_refresh_progress_hairline(
+    ui: &mut egui::Ui,
+    last_refresh: Option<DateTime<Utc>>,
+    next_refresh: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+    is_refreshing: bool,
+    palette: ThemePalette,
+) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.5), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(
+        rect,
+        CornerRadius::same(1),
+        Color32::from_rgba_unmultiplied(
+            palette.border_rgb.0,
+            palette.border_rgb.1,
+            palette.border_rgb.2,
+            28,
+        ),
+    );
+
+    if is_refreshing {
+        let t = ((ui.ctx().input(|i| i.time) as f32 * 0.9) % 1.0).clamp(0.0, 1.0);
+        let seg_w = (rect.width() * 0.28).max(24.0);
+        let x0 = rect.left() + (rect.width() - seg_w) * t;
+        let seg = Rect::from_min_size(pos2(x0, rect.top()), vec2(seg_w, rect.height()));
+        painter.rect_filled(
+            seg,
+            CornerRadius::same(1),
+            Color32::from_rgba_unmultiplied(56, 189, 248, 190),
+        );
+        return;
+    }
+
+    if let (Some(start), Some(end)) = (last_refresh, next_refresh) {
+        let total = end.signed_duration_since(start).num_milliseconds().max(1) as f32;
+        let elapsed = now.signed_duration_since(start).num_milliseconds().max(0) as f32;
+        let frac = (elapsed / total).clamp(0.0, 1.0);
+        let fill = Rect::from_min_size(rect.min, vec2(rect.width() * frac, rect.height()));
+        painter.rect_filled(
+            fill,
+            CornerRadius::same(1),
+            Color32::from_rgba_unmultiplied(125, 211, 252, 115),
+        );
+    }
+}
+
+fn window_pill_colors(window: &WindowKind) -> (Color32, Color32) {
+    match window {
+        WindowKind::Hourly => (
+            Color32::from_rgba_unmultiplied(251, 191, 36, 30),
+            Color32::from_rgb(252, 211, 77),
+        ),
+        WindowKind::FiveHour => (
+            Color32::from_rgba_unmultiplied(56, 189, 248, 28),
+            Color32::from_rgb(125, 211, 252),
+        ),
+        WindowKind::Weekly => (
+            Color32::from_rgba_unmultiplied(167, 139, 250, 30),
+            Color32::from_rgb(196, 181, 253),
+        ),
+        WindowKind::Daily | WindowKind::Monthly | WindowKind::Custom(_) => (
+            Color32::from_rgba_unmultiplied(148, 163, 184, 28),
+            Color32::from_rgb(203, 213, 225),
+        ),
+    }
+}
+
+fn window_pill(ui: &mut egui::Ui, label: &str, fill: Color32, text_color: Color32) {
+    egui::Frame::NONE
+        .fill(fill)
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(egui::Margin::symmetric(4, 1))
+        .show(ui, |ui| {
+            ui.label(
+                egui::RichText::new(label)
+                    .size(9.0)
+                    .monospace()
+                    .strong()
+                    .color(text_color),
+            );
+        });
+}
+
+fn bucket_hover_tooltip(
+    bucket: &UsageBucket,
+    now: DateTime<Utc>,
+    now_local: DateTime<Local>,
+    forecast: Option<&crate::history::BurnForecast>,
+) -> String {
+    let mut lines = vec![format!(
+        "{} — {:.1}% left ({:.1}% used)",
+        bucket.label, bucket.remaining_percent, bucket.used_percent
+    )];
+    let countdown = bucket.countdown_text(now);
+    match bucket.reset_local_text_at(now_local) {
+        Some(local_str) if !bucket.window_inactive => {
+            lines.push(format!("Resets in {countdown} ({local_str})"));
+        }
+        Some(local_str) => lines.push(local_str),
+        None => lines.push(format!("Reset: {countdown}")),
+    }
+    if let Some(pace) = bucket.pacing_summary(now) {
+        lines.push(pace);
+    }
+    if let Some(fc) = forecast {
+        lines.push(fc.short_text());
+    }
+    lines.join("\n")
+}
+
+fn badge(ui: &mut egui::Ui, text: &str, fill: Color32, text_color: Color32) -> egui::Response {
+    egui::Frame::NONE
+        .fill(fill)
+        .corner_radius(CornerRadius::same(5))
+        .inner_margin(egui::Margin::symmetric(5, 1))
+        .show(ui, |ui| {
+            ui.label(egui::RichText::new(text).size(9.5).strong().color(text_color));
+        })
+        .response
+}

@@ -1,0 +1,1035 @@
+pub mod auth_modal;
+pub mod icons;
+pub mod overlay;
+pub mod settings;
+
+use crate::auth::claude::ClaudePendingAuth;
+use crate::config::{self, AppConfig, OverlayTheme};
+use crate::models::{read_dashboard_snapshot, ProviderId, SharedDashboardState};
+use crate::poller::{AuthFeedback, PollerCommand, SharedRepaintHandle};
+use crate::tray::{TrayAction, TrayController};
+use egui::{Color32, CornerRadius, CursorIcon, ResizeDirection, Stroke, ViewportCommand, WindowLevel};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc::UnboundedSender;
+
+#[derive(Debug, Clone, Copy)]
+pub enum ScreenCorner {
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ThemePalette {
+    pub bg_rgb: (u8, u8, u8),
+    pub card_rgb: (u8, u8, u8),
+    pub border_rgb: (u8, u8, u8),
+    pub text_primary: Color32,
+    pub text_muted: Color32,
+}
+
+pub fn theme_palette(theme: OverlayTheme) -> ThemePalette {
+    match theme {
+        OverlayTheme::Obsidian => ThemePalette {
+            bg_rgb: (15, 20, 32),
+            card_rgb: (30, 41, 59),
+            border_rgb: (148, 163, 184),
+            text_primary: Color32::from_rgb(241, 245, 249),
+            text_muted: Color32::from_rgb(148, 163, 184),
+        },
+        OverlayTheme::Midnight => ThemePalette {
+            bg_rgb: (10, 12, 22),
+            card_rgb: (22, 27, 46),
+            border_rgb: (129, 140, 248),
+            text_primary: Color32::from_rgb(238, 242, 255),
+            text_muted: Color32::from_rgb(148, 163, 198),
+        },
+        OverlayTheme::Nord => ThemePalette {
+            bg_rgb: (36, 41, 51),
+            card_rgb: (46, 52, 64),
+            border_rgb: (136, 192, 208),
+            text_primary: Color32::from_rgb(236, 239, 244),
+            text_muted: Color32::from_rgb(163, 177, 198),
+        },
+        OverlayTheme::HighContrast => ThemePalette {
+            bg_rgb: (5, 7, 11),
+            card_rgb: (17, 24, 39),
+            border_rgb: (226, 232, 240),
+            text_primary: Color32::WHITE,
+            text_muted: Color32::from_rgb(203, 213, 225),
+        },
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveView {
+    Overlay,
+    Settings,
+    Auth(ProviderId),
+}
+
+pub struct AuthFormState {
+    pub claude_pending: Option<ClaudePendingAuth>,
+    pub claude_code_input: String,
+    pub manual_token_input: String,
+    pub manual_account_id_input: String,
+    pub show_manual_section: bool,
+    pub status_banner: Option<(bool, String)>,
+}
+
+impl Default for AuthFormState {
+    fn default() -> Self {
+        Self {
+            claude_pending: None,
+            claude_code_input: String::new(),
+            manual_token_input: String::new(),
+            manual_account_id_input: String::new(),
+            show_manual_section: false,
+            status_banner: None,
+        }
+    }
+}
+
+pub struct UsageMonitorApp {
+    pub config: AppConfig,
+    pub state: SharedDashboardState,
+    pub poller_tx: UnboundedSender<PollerCommand>,
+    pub feedback_rx: std::sync::mpsc::Receiver<AuthFeedback>,
+    pub tray: TrayController,
+    _repaint_handle: Arc<SharedRepaintHandle>,
+
+    pub active_view: ActiveView,
+    pub is_visible: bool,
+    pub allow_exit: bool,
+    pub auth_form: AuthFormState,
+    pub agy_path_draft: String,
+    pub toast: Option<(Instant, bool, String)>,
+    last_saved_window: Instant,
+    config_dirty_since: Option<Instant>,
+    initialized_viewport: bool,
+    last_auto_fit_height: f32,
+}
+
+impl UsageMonitorApp {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        config: AppConfig,
+        state: SharedDashboardState,
+        poller_tx: UnboundedSender<PollerCommand>,
+        feedback_rx: std::sync::mpsc::Receiver<AuthFeedback>,
+        tray: TrayController,
+        repaint_handle: Arc<SharedRepaintHandle>,
+    ) -> Self {
+        repaint_handle.set_context(cc.egui_ctx.clone());
+        apply_dark_theme(&cc.egui_ctx);
+
+        let agy_path_draft = config
+            .providers
+            .agy_binary_path
+            .clone()
+            .unwrap_or_default();
+
+        Self {
+            config,
+            state,
+            poller_tx,
+            feedback_rx,
+            tray,
+            _repaint_handle: repaint_handle,
+            active_view: ActiveView::Overlay,
+            is_visible: true,
+            allow_exit: false,
+            auth_form: AuthFormState::default(),
+            agy_path_draft,
+            toast: None,
+            last_saved_window: Instant::now(),
+            config_dirty_since: None,
+            initialized_viewport: false,
+            last_auto_fit_height: 0.0,
+        }
+    }
+
+    pub fn mark_config_dirty(&mut self) {
+        self.config_dirty_since = Some(Instant::now());
+    }
+
+    fn flush_debounced_config(&mut self, force: bool) {
+        let should_flush = match self.config_dirty_since {
+            Some(since) => force || since.elapsed() >= Duration::from_millis(600),
+            None => false,
+        };
+        if should_flush {
+            let _ = config::save_config(&self.config);
+            self.config_dirty_since = None;
+        }
+    }
+
+    pub fn push_toast(&mut self, is_error: bool, msg: String) {
+        self.toast = Some((Instant::now(), is_error, msg));
+    }
+
+    pub fn open_auth_for(&mut self, provider: ProviderId) {
+        self.auth_form = AuthFormState::default();
+        self.active_view = ActiveView::Auth(provider);
+        self.ensure_non_compact_size();
+    }
+
+    pub fn save_and_broadcast_config(&mut self, ctx: &egui::Context) {
+        let _ = config::save_config(&self.config);
+        let _ = self
+            .poller_tx
+            .send(PollerCommand::UpdateConfig(self.config.clone()));
+        self.sync_viewport_flags(ctx);
+    }
+
+    pub fn sync_viewport_flags(&self, ctx: &egui::Context) {
+        let level = if self.config.always_on_top {
+            WindowLevel::AlwaysOnTop
+        } else {
+            WindowLevel::Normal
+        };
+        ctx.send_viewport_cmd(ViewportCommand::WindowLevel(level));
+        ctx.send_viewport_cmd(ViewportCommand::MousePassthrough(self.config.click_through));
+    }
+
+    pub fn required_compact_height(&self) -> f32 {
+        let state = read_dashboard_snapshot(&self.state);
+        let mut h = 20.0 /* outer margin */ + 32.0 /* title bar + hairline */ + 28.0 /* footer + progress hairline */ + 10.0;
+        let mut count = 0usize;
+        for p in &state.providers {
+            if matches!(p.status, crate::models::ProviderStatus::Disabled) {
+                continue;
+            }
+            count += 1;
+            let rows = p.buckets.len().min(2);
+            // Card padding + header row (with emblem) + bucket rows + spacing
+            let card_h = if rows == 0 {
+                36.0
+            } else {
+                32.0 + (rows as f32) * 20.5
+            };
+            h += card_h + 5.0;
+        }
+        if count == 0 {
+            h += 60.0;
+        }
+        h.clamp(170.0, 580.0)
+    }
+
+    pub fn apply_window_size_for_mode(&mut self, ctx: &egui::Context) {
+        let size = if self.config.compact_mode && self.active_view == ActiveView::Overlay {
+            let min_h = self.required_compact_height();
+            self.last_auto_fit_height = min_h;
+            let h = if self.config.compact_auto_fit {
+                min_h
+            } else {
+                self.config.compact_size[1].clamp(160.0, 720.0)
+            };
+            egui::vec2(self.config.compact_size[0].clamp(250.0, 560.0), h)
+        } else {
+            egui::vec2(
+                self.config.window_size[0].clamp(300.0, 720.0),
+                self.config.window_size[1].clamp(300.0, 960.0),
+            )
+        };
+        ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
+    }
+
+    pub fn snap_to_corner(&mut self, ctx: &egui::Context, corner: ScreenCorner) {
+        let margin = 16.0_f32;
+        let taskbar_pad = 48.0_f32;
+        let (monitor_size, win_size) = ctx.input(|i| {
+            let vp = i.viewport();
+            let mon = vp.monitor_size.unwrap_or(egui::vec2(1920.0, 1080.0));
+            let win = vp
+                .outer_rect
+                .or(vp.inner_rect)
+                .map(|r| r.size())
+                .unwrap_or(egui::vec2(320.0, 320.0));
+            (mon, win)
+        });
+
+        let pos = match corner {
+            ScreenCorner::TopLeft => [margin, margin],
+            ScreenCorner::TopRight => [(monitor_size.x - win_size.x - margin).max(0.0), margin],
+            ScreenCorner::BottomLeft => [
+                margin,
+                (monitor_size.y - win_size.y - taskbar_pad).max(0.0),
+            ],
+            ScreenCorner::BottomRight => [
+                (monitor_size.x - win_size.x - margin).max(0.0),
+                (monitor_size.y - win_size.y - taskbar_pad).max(0.0),
+            ],
+        };
+
+        self.config.window_pos = Some(pos);
+        let _ = config::save_config(&self.config);
+        ctx.send_viewport_cmd(ViewportCommand::OuterPosition(egui::pos2(pos[0], pos[1])));
+    }
+
+    fn ensure_non_compact_size(&mut self) {
+        if self.config.compact_mode {
+            self.config.compact_mode = false;
+        }
+    }
+
+    fn handle_tray_actions(&mut self, ctx: &egui::Context) {
+        self.tray.drain_updates();
+
+        while let Ok(action) = self.tray.action_rx.try_recv() {
+            match action {
+                TrayAction::ShowOverlay => {
+                    self.is_visible = true;
+                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                }
+                TrayAction::ToggleOverlay => {
+                    self.is_visible = !self.is_visible;
+                    ctx.send_viewport_cmd(ViewportCommand::Visible(self.is_visible));
+                    if self.is_visible {
+                        ctx.send_viewport_cmd(ViewportCommand::Focus);
+                    }
+                }
+                TrayAction::ToggleCompact => {
+                    self.config.compact_mode = !self.config.compact_mode;
+                    if self.config.compact_mode {
+                        self.active_view = ActiveView::Overlay;
+                    }
+                    self.save_and_broadcast_config(ctx);
+                    self.apply_window_size_for_mode(ctx);
+                }
+                TrayAction::ToggleClickThrough => {
+                    self.config.click_through = !self.config.click_through;
+                    self.save_and_broadcast_config(ctx);
+                    let msg = if self.config.click_through {
+                        "Click-through ON (disable from tray icon)".to_string()
+                    } else {
+                        "Click-through OFF".to_string()
+                    };
+                    self.push_toast(false, msg);
+                }
+                TrayAction::ForceRefresh => {
+                    let _ = self.poller_tx.send(PollerCommand::ForceRefresh);
+                    self.push_toast(false, "Refreshing usage limits…".to_string());
+                }
+                TrayAction::OpenSettings => {
+                    self.is_visible = true;
+                    self.config.click_through = false;
+                    self.active_view = ActiveView::Settings;
+                    self.ensure_non_compact_size();
+                    self.sync_viewport_flags(ctx);
+                    self.apply_window_size_for_mode(ctx);
+                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                }
+                TrayAction::Quit => {
+                    let _ = config::save_config(&self.config);
+                    self.allow_exit = true;
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
+            }
+        }
+    }
+
+    fn handle_auth_feedback(&mut self) {
+        while let Ok(fb) = self.feedback_rx.try_recv() {
+            match fb {
+                AuthFeedback::Info(_p, msg) => {
+                    self.auth_form.status_banner = Some((false, msg.clone()));
+                    self.push_toast(false, msg);
+                }
+                AuthFeedback::Success(p, msg) => {
+                    self.auth_form.status_banner = Some((false, msg.clone()));
+                    self.push_toast(false, msg);
+                    if self.active_view == ActiveView::Auth(p) {
+                        self.active_view = ActiveView::Overlay;
+                    }
+                }
+                AuthFeedback::Error(_p, msg) => {
+                    self.auth_form.status_banner = Some((true, msg.clone()));
+                    self.push_toast(true, msg);
+                }
+            }
+        }
+    }
+
+    fn track_window_geometry(&mut self, ctx: &egui::Context) {
+        if self.last_saved_window.elapsed() < Duration::from_secs(3) {
+            return;
+        }
+        ctx.input(|i| {
+            let vp = i.viewport();
+            let mut changed = false;
+            if let Some(outer) = vp.outer_rect {
+                let pos = [outer.min.x, outer.min.y];
+                if self.config.window_pos != Some(pos) {
+                    self.config.window_pos = Some(pos);
+                    changed = true;
+                }
+            }
+            if let Some(inner) = vp.inner_rect {
+                let sz = [inner.width(), inner.height()];
+                if self.config.compact_mode {
+                    if (sz[0] - self.config.compact_size[0]).abs() > 4.0
+                        || (sz[1] - self.config.compact_size[1]).abs() > 4.0
+                    {
+                        self.config.compact_size = sz;
+                        changed = true;
+                    }
+                } else if (sz[0] - self.config.window_size[0]).abs() > 4.0
+                    || (sz[1] - self.config.window_size[1]).abs() > 4.0
+                {
+                    self.config.window_size = sz;
+                    changed = true;
+                }
+            }
+            if changed {
+                self.config_dirty_since = Some(Instant::now());
+                self.last_saved_window = Instant::now();
+            }
+        });
+    }
+}
+
+impl eframe::App for UsageMonitorApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        egui::Rgba::TRANSPARENT.to_array()
+    }
+
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if !self.initialized_viewport {
+            self.initialized_viewport = true;
+            self.sync_viewport_flags(ctx);
+            self.apply_window_size_for_mode(ctx);
+        }
+
+        // Intercept OS close button so the app hides to the system tray instead of exiting.
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_exit {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.is_visible = false;
+            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        }
+
+        self.handle_tray_actions(ctx);
+        self.handle_auth_feedback();
+        self.flush_debounced_config(self.allow_exit);
+
+        // When hidden in the system tray, skip UI layout/rendering and schedule ZERO periodic
+        // repaints so idle CPU & GPU usage stays near 0%. Tray/poller events wake us on demand.
+        if !self.is_visible {
+            return;
+        }
+
+        // Keyboard shortcuts when focused: F5 or Ctrl+R force refreshes; Esc returns to overlay.
+        let force_refresh_key = ctx.input(|i| {
+            i.key_pressed(egui::Key::F5)
+                || (i.modifiers.command && i.key_pressed(egui::Key::R))
+        });
+        if force_refresh_key {
+            let _ = self.poller_tx.send(PollerCommand::ForceRefresh);
+            self.push_toast(false, "Refreshing usage limits…".to_string());
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && self.active_view != ActiveView::Overlay {
+            self.active_view = ActiveView::Overlay;
+        }
+
+        // Clear expired toast after 5 seconds.
+        if let Some((created, _, _)) = &self.toast {
+            if created.elapsed() > Duration::from_secs(5) {
+                self.toast = None;
+            }
+        }
+
+        let palette = theme_palette(self.config.theme);
+        let alpha = (self.config.overlay_opacity.clamp(0.20, 0.98) * 255.0) as u8;
+        let bg_fill = Color32::from_rgba_unmultiplied(
+            palette.bg_rgb.0,
+            palette.bg_rgb.1,
+            palette.bg_rgb.2,
+            alpha,
+        );
+        let border_alpha = ((self.config.overlay_opacity + 0.15).min(1.0) * 155.0) as u8;
+        let border_color = if self.config.click_through {
+            Color32::from_rgba_unmultiplied(56, 189, 248, 210)
+        } else {
+            Color32::from_rgba_unmultiplied(
+                palette.border_rgb.0,
+                palette.border_rgb.1,
+                palette.border_rgb.2,
+                border_alpha,
+            )
+        };
+
+        // Inset the rounded glass shell 3px inside the OS viewport on all 4 sides so
+        // OpenGL/DWM fractional DPI scaling never clips edges or anti-aliased rounded corners.
+        let screen_rect = ctx.screen_rect();
+        let shell_rect = screen_rect.shrink(3.0);
+        let corner_r = 12.0_f32;
+        let padding = if self.config.compact_mode { 9.0 } else { 12.0 };
+        let content_rect = shell_rect.shrink(padding);
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ctx, |ui| {
+                let painter = ui.painter();
+
+                // Soft dark outer rim strictly inside the 3px transparent margin (never hits 0px)
+                painter.rect_stroke(
+                    shell_rect.expand(1.2),
+                    CornerRadius::same(corner_r as u8 + 1),
+                    Stroke::new(1.2_f32, Color32::from_black_alpha(85)),
+                    egui::StrokeKind::Inside,
+                );
+
+                // Main frosted-glass rounded shell with crisp Inside stroke (all 4 sides always visible)
+                painter.rect(
+                    shell_rect,
+                    CornerRadius::same(corner_r as u8),
+                    bg_fill,
+                    Stroke::new(
+                        if self.config.click_through { 1.5_f32 } else { 1.0_f32 },
+                        border_color,
+                    ),
+                    egui::StrokeKind::Inside,
+                );
+
+                // Subtle top-edge specular sheen aligned cleanly inside the shell
+                icons::paint_top_specular_sheen(painter, shell_rect, corner_r, 40);
+
+                // Strictly clip all inner UI to content_rect so no child can push borders off-screen
+                ui.scope_builder(egui::UiBuilder::new().max_rect(content_rect), |ui| {
+                    ui.set_clip_rect(content_rect);
+                    ui.set_min_size(content_rect.size());
+                    ui.set_max_size(content_rect.size());
+
+                    // Header / Drag bar
+                    self.render_title_bar(ctx, ui);
+
+                    // Crisp hairline separator below header
+                    let sep_y = ui.cursor().top() + 3.0;
+                    ui.painter().line_segment(
+                        [
+                            egui::pos2(content_rect.left(), sep_y),
+                            egui::pos2(content_rect.right(), sep_y),
+                        ],
+                        Stroke::new(
+                            0.75_f32,
+                            Color32::from_rgba_unmultiplied(
+                                palette.border_rgb.0,
+                                palette.border_rgb.1,
+                                palette.border_rgb.2,
+                                40,
+                            ),
+                        ),
+                    );
+                    ui.add_space(7.0);
+
+                    // Optional transient toast notification
+                    if let Some((_, is_err, msg)) = &self.toast {
+                        let (fill, text_col) = if *is_err {
+                            (
+                                Color32::from_rgba_unmultiplied(127, 29, 29, 215),
+                                Color32::from_rgb(254, 202, 202),
+                            )
+                        } else {
+                            (
+                                Color32::from_rgba_unmultiplied(15, 118, 110, 195),
+                                Color32::from_rgb(204, 251, 241),
+                            )
+                        };
+                        egui::Frame::NONE
+                            .fill(fill)
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(egui::Margin::symmetric(8, 4))
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(msg).size(10.5).color(text_col),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                        ui.add_space(5.0);
+                    }
+
+                    match self.active_view {
+                        ActiveView::Overlay => overlay::render(self, ctx, ui),
+                        ActiveView::Settings => settings::render(self, ctx, ui),
+                        ActiveView::Auth(provider) => auth_modal::render(self, ctx, ui, provider),
+                    }
+                });
+            });
+
+        // Auto-grow/shrink compact HUD when provider buckets finish loading if auto-fit is enabled.
+        if self.config.compact_mode
+            && self.config.compact_auto_fit
+            && self.active_view == ActiveView::Overlay
+        {
+            let needed_h = self.required_compact_height();
+            if (needed_h - self.last_auto_fit_height).abs() > 3.0 {
+                self.last_auto_fit_height = needed_h;
+                let w = self.config.compact_size[0].clamp(250.0, 560.0);
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(w, needed_h)));
+            }
+        }
+
+        self.handle_window_resize(ctx);
+        self.track_window_geometry(ctx);
+
+        // Adaptive repaint cadence when visible:
+        // - 1s while toast/refresh/pending config save or sub-minute timers are active
+        // - 5s otherwise to cut idle GPU wakeups while keeping countdowns accurate.
+        let snapshot = read_dashboard_snapshot(&self.state);
+        let now = chrono::Utc::now();
+        let next_due_soon = snapshot
+            .next_refresh_at
+            .map(|t| t.signed_duration_since(now).num_seconds() <= 65)
+            .unwrap_or(true);
+        let updated_recent = snapshot
+            .last_refresh
+            .map(|t| now.signed_duration_since(t).num_seconds() < 60)
+            .unwrap_or(true);
+
+        let repaint_delay = if snapshot.is_refreshing {
+            // Smooth 30fps refresh spinner animation only while actively polling (~0.5s)
+            Duration::from_millis(33)
+        } else if self.toast.is_some()
+            || self.config_dirty_since.is_some()
+            || next_due_soon
+            || updated_recent
+        {
+            Duration::from_secs(1)
+        } else {
+            Duration::from_secs(5)
+        };
+        ctx.request_repaint_after(repaint_delay);
+    }
+}
+
+impl UsageMonitorApp {
+    /// Enable native OS resizing from the edges and corners of the frameless overlay,
+    /// plus draw a subtle corner grip in the bottom-right corner.
+    fn handle_window_resize(&mut self, ctx: &egui::Context) {
+        if self.config.click_through {
+            return;
+        }
+
+        let rect = ctx.screen_rect();
+        let edge = 5.0_f32;
+        let bottom_corner = 14.0_f32;
+        let top_corner = 8.0_f32;
+
+        // Paint a subtle bottom-right resize grip tucked neatly inside the 3px-inset shell
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("resize_grip"),
+        ));
+        let grip_col = Color32::from_rgba_unmultiplied(148, 163, 184, 95);
+        let br = rect.shrink(3.0).right_bottom();
+        painter.line_segment(
+            [egui::pos2(br.x - 11.0, br.y - 5.0), egui::pos2(br.x - 5.0, br.y - 11.0)],
+            Stroke::new(1.1_f32, grip_col),
+        );
+        painter.line_segment(
+            [egui::pos2(br.x - 7.5, br.y - 5.0), egui::pos2(br.x - 5.0, br.y - 7.5)],
+            Stroke::new(1.1_f32, grip_col),
+        );
+
+        let (hover_pos, primary_pressed) = ctx.input(|i| {
+            (
+                i.pointer.hover_pos(),
+                i.pointer.button_pressed(egui::PointerButton::Primary),
+            )
+        });
+
+        let Some(pos) = hover_pos else {
+            return;
+        };
+
+        let left = pos.x <= rect.left() + edge;
+        let right = pos.x >= rect.right() - edge;
+        let top = pos.y <= rect.top() + edge;
+        let bottom = pos.y >= rect.bottom() - edge;
+
+        let in_br = pos.x >= rect.right() - bottom_corner && pos.y >= rect.bottom() - bottom_corner;
+        let in_bl = pos.x <= rect.left() + bottom_corner && pos.y >= rect.bottom() - bottom_corner;
+        let in_tr = pos.x >= rect.right() - top_corner && pos.y <= rect.top() + top_corner;
+        let in_tl = pos.x <= rect.left() + top_corner && pos.y <= rect.top() + top_corner;
+
+        let dir_and_cursor = if in_br || (right && bottom) {
+            Some((ResizeDirection::SouthEast, CursorIcon::ResizeNwSe))
+        } else if in_bl || (left && bottom) {
+            Some((ResizeDirection::SouthWest, CursorIcon::ResizeNeSw))
+        } else if in_tr || (right && top) {
+            Some((ResizeDirection::NorthEast, CursorIcon::ResizeNeSw))
+        } else if in_tl || (left && top) {
+            Some((ResizeDirection::NorthWest, CursorIcon::ResizeNwSe))
+        } else if right {
+            Some((ResizeDirection::East, CursorIcon::ResizeHorizontal))
+        } else if left {
+            Some((ResizeDirection::West, CursorIcon::ResizeHorizontal))
+        } else if bottom {
+            Some((ResizeDirection::South, CursorIcon::ResizeVertical))
+        } else if top {
+            Some((ResizeDirection::North, CursorIcon::ResizeVertical))
+        } else {
+            None
+        };
+
+        if let Some((dir, cursor)) = dir_and_cursor {
+            ctx.set_cursor_icon(cursor);
+            if primary_pressed {
+                if self.config.compact_mode && self.config.compact_auto_fit {
+                    self.config.compact_auto_fit = false;
+                }
+                ctx.send_viewport_cmd(ViewportCommand::BeginResize(dir));
+            }
+        }
+    }
+    fn render_title_bar(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        let header_height = 24.0;
+        let (rect, drag_resp) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), header_height),
+            egui::Sense::click_and_drag(),
+        );
+
+        if drag_resp.drag_started_by(egui::PointerButton::Primary) {
+            ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+        }
+        // Double-click title bar toggles Compact HUD <-> Expanded mode.
+        if drag_resp.double_clicked() {
+            self.config.compact_mode = !self.config.compact_mode;
+            self.active_view = ActiveView::Overlay;
+            self.save_and_broadcast_config(ctx);
+            self.apply_window_size_for_mode(ctx);
+        }
+        // Scroll wheel over title bar smoothly adjusts overlay opacity (debounced disk write).
+        if drag_resp.hovered() {
+            let scroll_y = ctx.input(|i| i.smooth_scroll_delta.y);
+            if scroll_y.abs() > 1.0 {
+                let delta = if scroll_y > 0.0 { 0.04 } else { -0.04 };
+                self.config.overlay_opacity = (self.config.overlay_opacity + delta).clamp(0.25, 0.98);
+                self.mark_config_dirty();
+            }
+        }
+
+        // Right-click context menu on header for fast overlay control.
+        let mut ctx_snap: Option<ScreenCorner> = None;
+        let mut ctx_toggle_compact = false;
+        let mut ctx_toggle_top = false;
+        let mut ctx_toggle_ct = false;
+        let mut ctx_opacity: Option<f32> = None;
+        let mut ctx_refresh = false;
+        let mut ctx_settings = false;
+        let mut ctx_hide = false;
+
+        drag_resp.context_menu(|ui| {
+            if ui.button("Force Refresh All (F5)").clicked() {
+                ctx_refresh = true;
+                ui.close_menu();
+            }
+            if ui
+                .button(if self.config.compact_mode {
+                    "Switch to Expanded Dashboard"
+                } else {
+                    "Switch to Compact HUD"
+                })
+                .clicked()
+            {
+                ctx_toggle_compact = true;
+                ui.close_menu();
+            }
+            if ui
+                .button(if self.config.always_on_top {
+                    "✓ Always on Top"
+                } else {
+                    "  Always on Top"
+                })
+                .clicked()
+            {
+                ctx_toggle_top = true;
+                ui.close_menu();
+            }
+            if ui
+                .button(if self.config.click_through {
+                    "✓ Click-Through"
+                } else {
+                    "  Click-Through (tray to disable)"
+                })
+                .clicked()
+            {
+                ctx_toggle_ct = true;
+                ui.close_menu();
+            }
+            ui.separator();
+            ui.menu_button("Snap to Corner", |ui| {
+                if ui.button("Top-Left").clicked() {
+                    ctx_snap = Some(ScreenCorner::TopLeft);
+                    ui.close_menu();
+                }
+                if ui.button("Top-Right").clicked() {
+                    ctx_snap = Some(ScreenCorner::TopRight);
+                    ui.close_menu();
+                }
+                if ui.button("Bottom-Left").clicked() {
+                    ctx_snap = Some(ScreenCorner::BottomLeft);
+                    ui.close_menu();
+                }
+                if ui.button("Bottom-Right").clicked() {
+                    ctx_snap = Some(ScreenCorner::BottomRight);
+                    ui.close_menu();
+                }
+            });
+            ui.menu_button("Opacity", |ui| {
+                for &(label, val) in &[("45%", 0.45f32), ("65%", 0.65), ("84%", 0.84), ("96%", 0.96)] {
+                    if ui.button(label).clicked() {
+                        ctx_opacity = Some(val);
+                        ui.close_menu();
+                    }
+                }
+            });
+            ui.separator();
+            if ui.button("Settings & Accounts").clicked() {
+                ctx_settings = true;
+                ui.close_menu();
+            }
+            if ui.button("Hide to System Tray").clicked() {
+                ctx_hide = true;
+                ui.close_menu();
+            }
+        });
+
+        if ctx_refresh {
+            let _ = self.poller_tx.send(PollerCommand::ForceRefresh);
+        }
+        if ctx_toggle_compact {
+            self.config.compact_mode = !self.config.compact_mode;
+            self.active_view = ActiveView::Overlay;
+            self.save_and_broadcast_config(ctx);
+            self.apply_window_size_for_mode(ctx);
+        }
+        if ctx_toggle_top {
+            self.config.always_on_top = !self.config.always_on_top;
+            self.save_and_broadcast_config(ctx);
+        }
+        if ctx_toggle_ct {
+            self.config.click_through = !self.config.click_through;
+            self.save_and_broadcast_config(ctx);
+        }
+        if let Some(op) = ctx_opacity {
+            self.config.overlay_opacity = op;
+            self.save_and_broadcast_config(ctx);
+        }
+        if let Some(corner) = ctx_snap {
+            self.snap_to_corner(ctx, corner);
+        }
+        if ctx_settings {
+            self.active_view = ActiveView::Settings;
+            self.ensure_non_compact_size();
+            self.apply_window_size_for_mode(ctx);
+        }
+        if ctx_hide {
+            self.is_visible = false;
+            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        }
+
+        let is_refreshing = read_dashboard_snapshot(&self.state).is_refreshing;
+        let palette = theme_palette(self.config.theme);
+
+        ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+            ui.horizontal_centered(|ui| {
+                // Live glowing status dot (pulses softly when refreshing)
+                let dot_color = if self.config.click_through {
+                    Color32::from_rgb(56, 189, 248)
+                } else if is_refreshing {
+                    Color32::from_rgb(56, 189, 248)
+                } else {
+                    Color32::from_rgb(52, 211, 153)
+                };
+                let (dot_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                let dc = dot_rect.center();
+                let halo_r = if is_refreshing {
+                    let t = (ctx.input(|i| i.time) as f32 * 5.0).sin() * 0.5 + 0.5;
+                    4.5 + t * 2.2
+                } else {
+                    5.2
+                };
+                ui.painter().circle_filled(
+                    dc,
+                    halo_r,
+                    Color32::from_rgba_unmultiplied(dot_color.r(), dot_color.g(), dot_color.b(), 48),
+                );
+                ui.painter().circle_filled(dc, 3.1, dot_color);
+
+                let title = match self.active_view {
+                    ActiveView::Overlay => {
+                        if self.config.compact_mode {
+                            "AI Limits"
+                        } else {
+                            "AI Usage Monitor"
+                        }
+                    }
+                    ActiveView::Settings => "Settings",
+                    ActiveView::Auth(p) => match p {
+                        ProviderId::Antigravity => "Sign in · Antigravity",
+                        ProviderId::Claude => "Sign in · Claude",
+                        ProviderId::ChatGpt => "Sign in · ChatGPT",
+                    },
+                };
+
+                ui.label(
+                    egui::RichText::new(title)
+                        .size(12.5)
+                        .strong()
+                        .color(palette.text_primary),
+                );
+
+                if self.config.click_through {
+                    egui::Frame::NONE
+                        .fill(Color32::from_rgba_unmultiplied(56, 189, 248, 40))
+                        .corner_radius(CornerRadius::same(4))
+                        .inner_margin(egui::Margin::symmetric(4, 1))
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new("PASS")
+                                    .size(8.5)
+                                    .strong()
+                                    .color(Color32::from_rgb(125, 211, 252)),
+                            );
+                        });
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+
+                    // Hide to tray
+                    if icons::header_icon_button(
+                        ui,
+                        icons::HeaderIcon::Minimize,
+                        false,
+                        "Hide to system tray",
+                    )
+                    .clicked()
+                    {
+                        self.is_visible = false;
+                        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+                    }
+
+                    // Settings toggle
+                    let settings_active = self.active_view == ActiveView::Settings;
+                    if icons::header_icon_button(
+                        ui,
+                        icons::HeaderIcon::Settings,
+                        settings_active,
+                        "Settings & Accounts",
+                    )
+                    .clicked()
+                    {
+                        if settings_active {
+                            self.active_view = ActiveView::Overlay;
+                            self.apply_window_size_for_mode(ctx);
+                        } else {
+                            self.active_view = ActiveView::Settings;
+                            self.ensure_non_compact_size();
+                            self.apply_window_size_for_mode(ctx);
+                        }
+                    }
+
+                    // Compact / Expanded toggle
+                    let compact_tip = if self.config.compact_mode {
+                        "Expand dashboard (or double-click header)"
+                    } else {
+                        "Compact HUD overlay (or double-click header)"
+                    };
+                    if icons::header_icon_button(
+                        ui,
+                        icons::HeaderIcon::Compact {
+                            is_compact: self.config.compact_mode,
+                        },
+                        self.config.compact_mode,
+                        compact_tip,
+                    )
+                    .clicked()
+                    {
+                        self.config.compact_mode = !self.config.compact_mode;
+                        self.active_view = ActiveView::Overlay;
+                        self.save_and_broadcast_config(ctx);
+                        self.apply_window_size_for_mode(ctx);
+                    }
+
+                    // Always-on-top pin
+                    if icons::header_icon_button(
+                        ui,
+                        icons::HeaderIcon::Pin,
+                        self.config.always_on_top,
+                        "Toggle Always-on-Top",
+                    )
+                    .clicked()
+                    {
+                        self.config.always_on_top = !self.config.always_on_top;
+                        self.save_and_broadcast_config(ctx);
+                    }
+
+                    // Force refresh
+                    if icons::header_icon_button(
+                        ui,
+                        icons::HeaderIcon::Refresh {
+                            spinning: is_refreshing,
+                        },
+                        is_refreshing,
+                        "Force refresh now (F5)",
+                    )
+                    .clicked()
+                    {
+                        let _ = self.poller_tx.send(PollerCommand::ForceRefresh);
+                    }
+                });
+            });
+        });
+    }
+}
+
+pub fn provider_accent_color(provider: ProviderId) -> Color32 {
+    match provider {
+        ProviderId::Antigravity => Color32::from_rgb(99, 179, 255),
+        ProviderId::Claude => Color32::from_rgb(245, 158, 107),
+        ProviderId::ChatGpt => Color32::from_rgb(52, 211, 153),
+    }
+}
+
+pub fn remaining_bar_color(remaining_percent: f64) -> Color32 {
+    if remaining_percent <= 15.0 {
+        Color32::from_rgb(248, 113, 113) // Rose/Red
+    } else if remaining_percent <= 40.0 {
+        Color32::from_rgb(251, 191, 36) // Amber
+    } else {
+        Color32::from_rgb(52, 211, 153) // Emerald
+    }
+}
+
+fn apply_dark_theme(ctx: &egui::Context) {
+    let mut visuals = egui::Visuals::dark();
+    visuals.window_fill = Color32::TRANSPARENT;
+    visuals.panel_fill = Color32::TRANSPARENT;
+    visuals.popup_shadow = egui::epaint::Shadow {
+        offset: [0, 6],
+        blur: 18,
+        spread: 0,
+        color: Color32::from_black_alpha(140),
+    };
+    visuals.menu_corner_radius = CornerRadius::same(8);
+    visuals.window_corner_radius = CornerRadius::same(10);
+    visuals.widgets.noninteractive.fg_stroke.color = Color32::from_rgb(226, 232, 240);
+    visuals.widgets.inactive.bg_fill = Color32::from_rgba_unmultiplied(30, 41, 59, 175);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(6);
+    visuals.widgets.hovered.bg_fill = Color32::from_rgba_unmultiplied(51, 65, 85, 220);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(6);
+    visuals.widgets.active.bg_fill = Color32::from_rgba_unmultiplied(56, 189, 248, 185);
+    visuals.widgets.active.corner_radius = CornerRadius::same(6);
+    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(56, 189, 248, 85);
+    visuals.selection.stroke = Stroke::new(1.0_f32, Color32::from_rgb(125, 211, 252));
+    ctx.set_visuals(visuals);
+}

@@ -1,0 +1,414 @@
+use crate::auth::chatgpt as chatgpt_auth;
+use crate::models::{
+    AuthSource, CreditsInfo, ProviderId, ProviderSnapshot, ProviderStatus, UsageBucket, WindowKind,
+};
+use chrono::{DateTime, Duration, Utc};
+use reqwest::{Client, StatusCode};
+use serde::Deserialize;
+
+const CHATGPT_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
+const CODEX_USER_AGENT: &str = "codex-cli/0.1.0";
+
+#[derive(Debug, Deserialize)]
+struct ChatGptUsageResponse {
+    email: Option<String>,
+    plan_type: Option<String>,
+    rate_limit: Option<RateLimitObject>,
+    additional_rate_limits: Option<Vec<AdditionalRateLimit>>,
+    code_review_rate_limit: Option<CodeReviewRateLimit>,
+    credits: Option<ChatGptCredits>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RateLimitObject {
+    primary_window: Option<WindowObject>,
+    secondary_window: Option<WindowObject>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AdditionalRateLimit {
+    title: Option<String>,
+    id: Option<String>,
+    primary_window: Option<WindowObject>,
+    secondary_window: Option<WindowObject>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CodeReviewRateLimit {
+    primary_window: Option<WindowObject>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WindowObject {
+    used_percent: f64,
+    limit_window_seconds: Option<i64>,
+    reset_after_seconds: Option<i64>,
+    reset_at: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatGptCredits {
+    has_credits: Option<bool>,
+    unlimited: Option<bool>,
+    balance: Option<serde_json::Value>,
+}
+
+pub async fn fetch(client: &Client) -> ProviderSnapshot {
+    let candidates = chatgpt_auth::discover_all_credentials();
+    if candidates.is_empty() {
+        return ProviderSnapshot {
+            provider: ProviderId::ChatGpt,
+            status: ProviderStatus::AuthRequired(
+                "No Codex CLI session found. Click Sign In to authenticate via browser."
+                    .to_string(),
+            ),
+            auth_source: None,
+            plan_name: None,
+            account_label: None,
+            buckets: Vec::new(),
+            credits: None,
+            last_updated: None,
+            last_error: None,
+        };
+    }
+
+    let mut last_auth_failure: Option<ProviderSnapshot> = None;
+
+    for mut creds in candidates {
+        if creds.record.is_expired_soon() && creds.record.refresh_token.is_some() {
+            if let Ok(refreshed) = chatgpt_auth::refresh_access_token(client, &creds.record).await {
+                creds.record = refreshed;
+            }
+        }
+
+        let mut resp = match send_usage_request(
+            client,
+            &creds.record.access_token,
+            creds.record.account_id.as_deref(),
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(err) => return error_snapshot(creds.source, format!("ChatGPT request failed: {err}")),
+        };
+
+        if matches!(resp.status(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+            && creds.record.refresh_token.is_some()
+        {
+            if let Ok(refreshed) = chatgpt_auth::refresh_access_token(client, &creds.record).await {
+                creds.record = refreshed;
+                match send_usage_request(
+                    client,
+                    &creds.record.access_token,
+                    creds.record.account_id.as_deref(),
+                )
+                .await
+                {
+                    Ok(r) => resp = r,
+                    Err(err) => {
+                        return error_snapshot(creds.source, format!("ChatGPT retry failed: {err}"))
+                    }
+                }
+            }
+        }
+
+        let status = resp.status();
+        if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+            let body = resp.text().await.unwrap_or_default();
+            let msg = if body.trim().is_empty() {
+                format!("ChatGPT session expired ({status}). Please sign in again via browser.")
+            } else {
+                format!("ChatGPT auth error ({status}): {}", truncate(body.trim(), 160))
+            };
+            last_auth_failure = Some(ProviderSnapshot {
+                provider: ProviderId::ChatGpt,
+                status: ProviderStatus::AuthRequired(msg.clone()),
+                auth_source: Some(creds.source),
+                plan_name: None,
+                account_label: creds.record.account_label,
+                buckets: Vec::new(),
+                credits: None,
+                last_updated: None,
+                last_error: Some(msg),
+            });
+            continue;
+        }
+
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            return error_snapshot(
+                creds.source,
+                "ChatGPT usage endpoint rate-limited (HTTP 429).".to_string(),
+            );
+        }
+
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return error_snapshot(
+                creds.source,
+                format!("ChatGPT API error ({status}): {}", truncate(&body, 160)),
+            );
+        }
+
+        let body = match resp.text().await {
+            Ok(b) => b,
+            Err(err) => return error_snapshot(creds.source, format!("Read ChatGPT body failed: {err}")),
+        };
+
+        return match parse_chatgpt_usage_json(&body, creds.source.clone(), creds.record.account_label) {
+            Ok(snap) => snap,
+            Err(err) => error_snapshot(creds.source, err),
+        };
+    }
+
+    last_auth_failure.unwrap_or_else(|| ProviderSnapshot {
+        provider: ProviderId::ChatGpt,
+        status: ProviderStatus::AuthRequired(
+            "ChatGPT session expired or unauthorized. Please sign in again via browser.".to_string(),
+        ),
+        auth_source: None,
+        plan_name: None,
+        account_label: None,
+        buckets: Vec::new(),
+        credits: None,
+        last_updated: None,
+        last_error: None,
+    })
+}
+
+async fn send_usage_request(
+    client: &Client,
+    access_token: &str,
+    account_id: Option<&str>,
+) -> Result<reqwest::Response, reqwest::Error> {
+    let mut req = client
+        .get(CHATGPT_USAGE_URL)
+        .header("Authorization", format!("Bearer {access_token}"))
+        .header("User-Agent", CODEX_USER_AGENT)
+        .header("Accept", "application/json");
+
+    if let Some(acct) = account_id {
+        if !acct.trim().is_empty() {
+            req = req.header("ChatGPT-Account-Id", acct);
+        }
+    }
+
+    req.send().await
+}
+
+pub fn parse_chatgpt_usage_json(
+    raw: &str,
+    source: AuthSource,
+    fallback_email: Option<String>,
+) -> Result<ProviderSnapshot, String> {
+    let data: ChatGptUsageResponse = serde_json::from_str(raw)
+        .map_err(|e| format!("Failed to parse ChatGPT usage JSON: {e}"))?;
+
+    let now = Utc::now();
+    let mut buckets = Vec::new();
+
+    if let Some(rl) = data.rate_limit {
+        if let Some(primary) = rl.primary_window {
+            let kind = primary
+                .limit_window_seconds
+                .map(WindowKind::from_seconds)
+                .unwrap_or(WindowKind::FiveHour);
+            let label = format!("{} Window", kind.display_label());
+            buckets.push(window_to_bucket(
+                label,
+                Some("ChatGPT / Codex".to_string()),
+                kind,
+                &primary,
+                now,
+            ));
+        }
+        if let Some(secondary) = rl.secondary_window {
+            let kind = secondary
+                .limit_window_seconds
+                .map(WindowKind::from_seconds)
+                .unwrap_or(WindowKind::Weekly);
+            let label = format!("{} Limit", kind.display_label());
+            buckets.push(window_to_bucket(
+                label,
+                Some("ChatGPT / Codex".to_string()),
+                kind,
+                &secondary,
+                now,
+            ));
+        }
+    }
+
+    if let Some(extras) = data.additional_rate_limits {
+        for extra in extras {
+            let title = extra
+                .title
+                .or(extra.id)
+                .unwrap_or_else(|| "Additional".to_string());
+            if let Some(primary) = extra.primary_window {
+                let kind = primary
+                    .limit_window_seconds
+                    .map(WindowKind::from_seconds)
+                    .unwrap_or(WindowKind::FiveHour);
+                buckets.push(window_to_bucket(
+                    format!("{} · {}", title, kind.short_label()),
+                    Some(title.clone()),
+                    kind,
+                    &primary,
+                    now,
+                ));
+            }
+            if let Some(secondary) = extra.secondary_window {
+                let kind = secondary
+                    .limit_window_seconds
+                    .map(WindowKind::from_seconds)
+                    .unwrap_or(WindowKind::Weekly);
+                buckets.push(window_to_bucket(
+                    format!("{} · {}", title, kind.short_label()),
+                    Some(title.clone()),
+                    kind,
+                    &secondary,
+                    now,
+                ));
+            }
+        }
+    }
+
+    if let Some(cr) = data.code_review_rate_limit {
+        if let Some(primary) = cr.primary_window {
+            let kind = primary
+                .limit_window_seconds
+                .map(WindowKind::from_seconds)
+                .unwrap_or(WindowKind::Weekly);
+            buckets.push(window_to_bucket(
+                format!("Code Review · {}", kind.short_label()),
+                Some("Code Review".to_string()),
+                kind,
+                &primary,
+                now,
+            ));
+        }
+    }
+
+    let plan_name = data.plan_type.map(|p| title_case(&p));
+    let account_label = data.email.or(fallback_email);
+
+    let credits = data.credits.and_then(|c| {
+        if c.unlimited == Some(true) {
+            Some(CreditsInfo {
+                label: "Credits".to_string(),
+                detail: "Unlimited".to_string(),
+            })
+        } else if c.has_credits == Some(true) {
+            let bal = match c.balance {
+                Some(serde_json::Value::Number(n)) => format!("{n} credits"),
+                Some(serde_json::Value::String(s)) => s,
+                _ => "Active".to_string(),
+            };
+            Some(CreditsInfo {
+                label: "Credits".to_string(),
+                detail: bal,
+            })
+        } else {
+            None
+        }
+    });
+
+    Ok(ProviderSnapshot {
+        provider: ProviderId::ChatGpt,
+        status: ProviderStatus::Connected,
+        auth_source: Some(source),
+        plan_name,
+        account_label,
+        buckets,
+        credits,
+        last_updated: Some(now),
+        last_error: None,
+    })
+}
+
+fn window_to_bucket(
+    label: String,
+    group: Option<String>,
+    kind: WindowKind,
+    w: &WindowObject,
+    now: DateTime<Utc>,
+) -> UsageBucket {
+    let resets_at = w
+        .reset_at
+        .and_then(|ts| DateTime::from_timestamp(ts, 0))
+        .or_else(|| w.reset_after_seconds.map(|s| now + Duration::seconds(s)));
+    UsageBucket::from_used_percent(label, group, kind, w.used_percent, resets_at)
+}
+
+fn title_case(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        None => String::new(),
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+    }
+}
+
+fn error_snapshot(source: AuthSource, msg: String) -> ProviderSnapshot {
+    ProviderSnapshot {
+        provider: ProviderId::ChatGpt,
+        status: ProviderStatus::Error(msg.clone()),
+        auth_source: Some(source),
+        plan_name: None,
+        account_label: None,
+        buckets: Vec::new(),
+        credits: None,
+        last_updated: None,
+        last_error: Some(msg),
+    }
+}
+
+fn truncate(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        s
+    } else {
+        &s[..max]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_chatgpt_wham_usage_response() {
+        let sample = r#"{
+          "email": "user@example.com",
+          "plan_type": "plus",
+          "rate_limit": {
+            "allowed": true,
+            "limit_reached": false,
+            "primary_window": {
+              "used_percent": 45.0,
+              "limit_window_seconds": 18000,
+              "reset_after_seconds": 7200,
+              "reset_at": 1797950000
+            },
+            "secondary_window": {
+              "used_percent": 22.0,
+              "limit_window_seconds": 604800,
+              "reset_after_seconds": 300000,
+              "reset_at": 1798250000
+            }
+          },
+          "credits": {
+            "has_credits": true,
+            "unlimited": false,
+            "balance": 15.0
+          }
+        }"#;
+
+        let snap = parse_chatgpt_usage_json(sample, AuthSource::BrowserOAuth, None).unwrap();
+        assert_eq!(snap.status, ProviderStatus::Connected);
+        assert_eq!(snap.plan_name.as_deref(), Some("Plus"));
+        assert_eq!(snap.buckets.len(), 2);
+        assert_eq!(snap.buckets[0].window, WindowKind::FiveHour);
+        assert!((snap.buckets[0].remaining_percent - 55.0).abs() < 0.01);
+        assert_eq!(snap.buckets[1].window, WindowKind::Weekly);
+        assert!((snap.buckets[1].remaining_percent - 78.0).abs() < 0.01);
+        assert!(snap.credits.is_some());
+    }
+}
