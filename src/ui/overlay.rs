@@ -24,6 +24,7 @@ pub fn render(app: &mut UsageMonitorApp, _ctx: &egui::Context, ui: &mut egui::Ui
     let show_sparklines = app.config.show_sparklines;
     let mut sign_in_requested: Option<ProviderId> = None;
     let mut refresh_provider_requested: Option<ProviderId> = None;
+    let mut toggle_collapse: Option<usize> = None;
 
     let best_headroom = if app.config.show_best_headroom {
         snapshot_state.best_headroom_provider()
@@ -35,9 +36,9 @@ pub fn render(app: &mut UsageMonitorApp, _ctx: &egui::Context, ui: &mut egui::Ui
     let footer_h = if app.config.compact_mode {
         26.0_f32
     } else if best_headroom.is_some() {
-        54.0_f32
+        52.0_f32
     } else {
-        34.0_f32
+        32.0_f32
     };
     let body_rect = Rect::from_min_max(
         avail.min,
@@ -52,7 +53,7 @@ pub fn render(app: &mut UsageMonitorApp, _ctx: &egui::Context, ui: &mut egui::Ui
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 let mut shown_any = false;
-                for provider_snap in &snapshot_state.providers {
+                for (idx, provider_snap) in snapshot_state.providers.iter().enumerate() {
                     if matches!(provider_snap.status, ProviderStatus::Disabled) {
                         continue;
                     }
@@ -69,6 +70,7 @@ pub fn render(app: &mut UsageMonitorApp, _ctx: &egui::Context, ui: &mut egui::Ui
                             &mut sign_in_requested,
                         );
                     } else {
+                        let collapsed = app.collapsed_providers.get(idx).copied().unwrap_or(false);
                         render_expanded_card(
                             ui,
                             provider_snap,
@@ -78,12 +80,15 @@ pub fn render(app: &mut UsageMonitorApp, _ctx: &egui::Context, ui: &mut egui::Ui
                             low_threshold,
                             stale_after_secs,
                             show_sparklines,
+                            collapsed,
                             palette,
                             &mut sign_in_requested,
                             &mut refresh_provider_requested,
+                            &mut toggle_collapse,
+                            idx,
                         );
                     }
-                    ui.add_space(if app.config.compact_mode { 5.0 } else { 8.0 });
+                    ui.add_space(if app.config.compact_mode { 5.0 } else { 7.0 });
                 }
 
                 if !shown_any {
@@ -99,6 +104,11 @@ pub fn render(app: &mut UsageMonitorApp, _ctx: &egui::Context, ui: &mut egui::Ui
             });
     });
 
+    if let Some(idx) = toggle_collapse {
+        if let Some(slot) = app.collapsed_providers.get_mut(idx) {
+            *slot = !*slot;
+        }
+    }
     if let Some(pid) = sign_in_requested {
         app.open_auth_for(pid);
     }
@@ -115,6 +125,13 @@ pub fn render(app: &mut UsageMonitorApp, _ctx: &egui::Context, ui: &mut egui::Ui
             if let Some((best_pid, best_rem)) = best_headroom {
                 let accent = provider_accent_color(best_pid);
                 ui.horizontal(|ui| {
+                    let (dot_rect, _) = ui.allocate_exact_size(vec2(7.0, 7.0), Sense::hover());
+                    ui.painter().circle_filled(
+                        dot_rect.center(),
+                        3.5,
+                        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 55),
+                    );
+                    ui.painter().circle_filled(dot_rect.center(), 2.1, accent);
                     ui.label(
                         egui::RichText::new("Most headroom")
                             .size(10.0)
@@ -324,7 +341,7 @@ fn render_compact_card(
         }
     });
 
-    icons::paint_top_specular_sheen(ui.painter(), resp.response.rect, 9.0, 26);
+    icons::paint_tinted_specular_sheen(ui.painter(), resp.response.rect, 9.0, accent, 32);
 }
 
 fn render_compact_bucket_row(
@@ -345,7 +362,7 @@ fn render_compact_bucket_row(
         ui.spacing_mut().item_spacing.x = 5.0;
         window_pill(ui, bucket.window.short_label(), win_bg, win_fg);
 
-        let bar_width = (ui.available_width() - 94.0).max(52.0);
+        let bar_width = (ui.available_width() - 90.0).max(54.0);
         draw_usage_bar(ui, bar_width, 6.5, rem, pace_mark, bar_col);
 
         let mut pct_buf = StackStr::<8>::new();
@@ -363,7 +380,6 @@ fn render_compact_bucket_row(
             ui.label(
                 egui::RichText::new(cd_buf.as_str())
                     .size(9.5)
-                    .monospace()
                     .color(palette.text_muted),
             );
         });
@@ -386,9 +402,12 @@ fn render_expanded_card(
     low_threshold: f64,
     stale_after_secs: i64,
     show_sparklines: bool,
+    collapsed: bool,
     palette: ThemePalette,
     sign_in_requested: &mut Option<ProviderId>,
     refresh_provider_requested: &mut Option<ProviderId>,
+    toggle_collapse: &mut Option<usize>,
+    provider_idx: usize,
 ) {
     let accent = provider_accent_color(snap.provider);
     let is_low = snap
@@ -402,30 +421,53 @@ fn render_expanded_card(
     let border_col = if is_low {
         Color32::from_rgba_unmultiplied(248, 113, 113, 185)
     } else {
-        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 68)
+        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 72)
+    };
+    let card_margin = if collapsed {
+        egui::Margin::symmetric(10, 7)
+    } else {
+        egui::Margin::symmetric(11, 9)
     };
     let card_frame = egui::Frame::NONE
         .fill(Color32::from_rgba_unmultiplied(
             palette.card_rgb.0,
             palette.card_rgb.1,
             palette.card_rgb.2,
-            152,
+            154,
         ))
         .corner_radius(CornerRadius::same(11))
         .stroke(Stroke::new(1.0_f32, border_col))
-        .inner_margin(egui::Margin::same(11));
+        .inner_margin(card_margin);
 
     let resp = card_frame.show(ui, |ui| {
-        // Card Header
+        // Card Header (click chevron or provider name to collapse/expand)
         ui.horizontal(|ui| {
+            let chev = icons::paint_chevron(ui, collapsed, palette.text_muted)
+                .on_hover_text(if collapsed { "Expand provider" } else { "Collapse provider" });
+            if chev.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if chev.clicked() {
+                *toggle_collapse = Some(provider_idx);
+            }
+
             icons::paint_provider_emblem(ui, snap.provider, 18.0, accent);
 
-            ui.label(
-                egui::RichText::new(snap.provider.display_name())
-                    .size(13.0)
-                    .strong()
-                    .color(palette.text_primary),
+            let title_resp = ui.add(
+                egui::Label::new(
+                    egui::RichText::new(snap.provider.display_name())
+                        .size(13.0)
+                        .strong()
+                        .color(palette.text_primary),
+                )
+                .sense(Sense::click()),
             );
+            if title_resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if title_resp.clicked() {
+                *toggle_collapse = Some(provider_idx);
+            }
 
             if let Some(plan) = &snap.plan_name {
                 badge(
@@ -455,18 +497,40 @@ fn render_expanded_card(
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let single_btn = egui::Button::new(
-                    egui::RichText::new("↻")
-                        .size(10.0)
-                        .color(palette.text_muted),
+                if collapsed {
+                    // Compact inline summary chips when card is collapsed
+                    if snap.buckets.is_empty() {
+                        ui.label(
+                            egui::RichText::new(match &snap.status {
+                                ProviderStatus::AuthRequired(_) => "Sign in",
+                                ProviderStatus::Error(_) => "Error",
+                                _ => "—",
+                            })
+                            .size(10.5)
+                            .color(palette.text_muted),
+                        );
+                    } else {
+                        for bucket in snap.buckets.iter().take(2).rev() {
+                            let rem = bucket.remaining_percent;
+                            let col = remaining_bar_color(rem);
+                            let mut chip = StackStr::<16>::new();
+                            let _ = write!(chip, "{} {:.0}%", bucket.window.short_label(), rem);
+                            badge(
+                                ui,
+                                chip.as_str(),
+                                Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 28),
+                                col,
+                            );
+                        }
+                    }
+                    return;
+                }
+
+                if icons::card_refresh_button(
+                    ui,
+                    &format!("Refresh {} only", snap.provider.display_name()),
                 )
-                .fill(Color32::from_rgba_unmultiplied(148, 163, 184, 24))
-                .corner_radius(CornerRadius::same(5))
-                .min_size(vec2(18.0, 16.0));
-                if ui
-                    .add(single_btn)
-                    .on_hover_text(format!("Refresh {} only", snap.provider.display_name()))
-                    .clicked()
+                .clicked()
                 {
                     *refresh_provider_requested = Some(snap.provider);
                 }
@@ -496,7 +560,11 @@ fn render_expanded_card(
             });
         });
 
-        ui.add_space(7.0);
+        if collapsed {
+            return;
+        }
+
+        ui.add_space(6.0);
 
         // Card Body
         match &snap.status {
@@ -547,7 +615,7 @@ fn render_expanded_card(
                 } else {
                     for (idx, bucket) in snap.buckets.iter().enumerate() {
                         if idx > 0 {
-                            ui.add_space(7.0);
+                            ui.add_space(6.0);
                         }
                         render_expanded_bucket(
                             ui,
@@ -563,7 +631,7 @@ fn render_expanded_card(
                 }
 
                 if let Some(credits) = &snap.credits {
-                    ui.add_space(7.0);
+                    ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         ui.label(
                             egui::RichText::new(format!("{}:", credits.label))
@@ -591,8 +659,8 @@ fn render_expanded_card(
         }
     });
 
-    // Subtle glass specular top rim on each card
-    icons::paint_top_specular_sheen(ui.painter(), resp.response.rect, 11.0, 30);
+    // Subtle accent-tinted glass specular top rim on each card
+    icons::paint_tinted_specular_sheen(ui.painter(), resp.response.rect, 11.0, accent, 38);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -608,6 +676,7 @@ fn render_expanded_bucket(
 ) {
     let rem = bucket.remaining_percent;
     let bar_col = remaining_bar_color(rem);
+    let is_critical = rem <= 15.0;
     let samples = history.samples_for(provider, &bucket.label);
     let forecast = if show_sparklines {
         history.forecast(provider, bucket, now)
@@ -627,13 +696,33 @@ fn render_expanded_bucket(
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let mut pct_buf = StackStr::<8>::new();
             let _ = write!(pct_buf, "{:.0}%", rem);
-            ui.label(
-                egui::RichText::new(pct_buf.as_str())
-                    .size(12.0)
-                    .monospace()
-                    .strong()
-                    .color(bar_col),
-            );
+            if is_critical {
+                egui::Frame::NONE
+                    .fill(Color32::from_rgba_unmultiplied(248, 113, 113, 38))
+                    .stroke(Stroke::new(
+                        0.8_f32,
+                        Color32::from_rgba_unmultiplied(248, 113, 113, 115),
+                    ))
+                    .corner_radius(CornerRadius::same(5))
+                    .inner_margin(egui::Margin::symmetric(5, 0))
+                    .show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new(pct_buf.as_str())
+                                .size(11.5)
+                                .monospace()
+                                .strong()
+                                .color(Color32::from_rgb(254, 202, 202)),
+                        );
+                    });
+            } else {
+                ui.label(
+                    egui::RichText::new(pct_buf.as_str())
+                        .size(12.0)
+                        .monospace()
+                        .strong()
+                        .color(bar_col),
+                );
+            }
             if show_sparklines && samples.len() >= 2 {
                 let sample_count = samples.len();
                 draw_sparkline(ui, 46.0, 14.0, samples, bar_col).on_hover_ui(|ui| {
@@ -653,13 +742,13 @@ fn render_expanded_bucket(
             .or_else(|| history.forecast(provider, bucket, now));
         ui.label(bucket_hover_tooltip(bucket, now, now_local, fc.as_ref()));
     });
-    ui.add_space(3.0);
+    ui.add_space(2.5);
 
     ui.horizontal(|ui| {
         let countdown = bucket.countdown_text(now);
         let reset_text = match bucket.reset_local_text_at(now_local) {
             Some(local_str) if !bucket.window_inactive => {
-                format!("Resets in {countdown} · {local_str}")
+                format!("Resets {countdown} · {local_str}")
             }
             Some(local_str) => local_str,
             None => format!("Reset: {countdown}"),
@@ -671,27 +760,30 @@ fn render_expanded_bucket(
         );
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let mut used_buf = StackStr::<16>::new();
-            let _ = write!(used_buf, "{:.0}% used", bucket.used_percent);
-            ui.label(
-                egui::RichText::new(used_buf.as_str())
-                    .size(9.5)
-                    .monospace()
-                    .color(Color32::from_rgb(100, 116, 139)),
-            );
+            if let Some(fc) = &forecast {
+                let (bg, fg) = if fc.is_warning() {
+                    (
+                        Color32::from_rgba_unmultiplied(245, 158, 11, 34),
+                        Color32::from_rgb(252, 211, 77),
+                    )
+                } else {
+                    (
+                        Color32::from_rgba_unmultiplied(56, 189, 248, 26),
+                        Color32::from_rgb(125, 211, 252),
+                    )
+                };
+                badge(ui, &fc.compact_badge_text(), bg, fg).on_hover_text(fc.short_text());
+            } else {
+                let mut used_buf = StackStr::<16>::new();
+                let _ = write!(used_buf, "{:.0}% used", bucket.used_percent);
+                ui.label(
+                    egui::RichText::new(used_buf.as_str())
+                        .size(9.5)
+                        .color(Color32::from_rgb(100, 116, 139)),
+                );
+            }
         });
     });
-
-    if show_sparklines {
-        if let Some(fc) = forecast {
-            let fc_col = if fc.is_warning() {
-                Color32::from_rgb(251, 191, 36)
-            } else {
-                Color32::from_rgb(125, 211, 252)
-            };
-            ui.label(egui::RichText::new(fc.short_text()).size(9.5).color(fc_col));
-        }
-    }
 }
 
 /// Signature glass HUD progress gauge with recessed track, subtle quarter dividers,

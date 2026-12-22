@@ -60,6 +60,7 @@ dependencies = [
  "gtk",
  "open",
  "rand 0.9.5",
+ "raw-window-handle",
  "reqwest",
  "serde",
  "serde_json",

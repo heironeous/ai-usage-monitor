@@ -7,7 +7,7 @@ use crate::auth::claude::ClaudePendingAuth;
 use crate::config::{self, AppConfig, OverlayTheme};
 use crate::models::{read_dashboard_snapshot, ProviderId, SharedDashboardState};
 use crate::poller::{AuthFeedback, PollerCommand, SharedRepaintHandle};
-use crate::tray::{TrayAction, TrayController};
+use crate::tray::{TrayAction, TrayCheckState, TrayController};
 use egui::{Color32, CornerRadius, CursorIcon, ResizeDirection, Stroke, ViewportCommand, WindowLevel};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -98,7 +98,7 @@ pub struct UsageMonitorApp {
     pub poller_tx: UnboundedSender<PollerCommand>,
     pub feedback_rx: std::sync::mpsc::Receiver<AuthFeedback>,
     pub tray: TrayController,
-    _repaint_handle: Arc<SharedRepaintHandle>,
+    repaint_handle: Arc<SharedRepaintHandle>,
 
     pub active_view: ActiveView,
     pub is_visible: bool,
@@ -106,6 +106,8 @@ pub struct UsageMonitorApp {
     pub auth_form: AuthFormState,
     pub agy_path_draft: String,
     pub toast: Option<(Instant, bool, String)>,
+    pub collapsed_providers: [bool; 3],
+    opacity_hud_until: Option<Instant>,
     last_saved_window: Instant,
     config_dirty_since: Option<Instant>,
     initialized_viewport: bool,
@@ -130,6 +132,15 @@ impl UsageMonitorApp {
         read_only_config: bool,
     ) -> Self {
         repaint_handle.set_context(cc.egui_ctx.clone());
+        #[cfg(target_os = "windows")]
+        {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let Ok(handle) = cc.window_handle() {
+                if let RawWindowHandle::Win32(win32) = handle.as_raw() {
+                    repaint_handle.set_hwnd(win32.hwnd.get());
+                }
+            }
+        }
         apply_dark_theme(&cc.egui_ctx);
 
         let agy_path_draft = config
@@ -144,13 +155,15 @@ impl UsageMonitorApp {
             poller_tx,
             feedback_rx,
             tray,
-            _repaint_handle: repaint_handle,
+            repaint_handle,
             active_view: ActiveView::Overlay,
             is_visible: true,
             allow_exit: false,
             auth_form: AuthFormState::default(),
             agy_path_draft,
             toast: None,
+            collapsed_providers: [false; 3],
+            opacity_hud_until: None,
             last_saved_window: Instant::now(),
             config_dirty_since: None,
             initialized_viewport: false,
@@ -213,7 +226,7 @@ impl UsageMonitorApp {
 
     pub fn required_compact_height(&self) -> f32 {
         let state = read_dashboard_snapshot(&self.state);
-        let mut h = 28.0 /* outer margin + 3px shell inset */ + 34.0 /* title bar + hairline */ + 30.0 /* footer + progress hairline */ + 12.0;
+        let mut h = 24.0 /* outer margin + 3px shell inset */ + 33.0 /* title bar + hairline */ + 28.0 /* footer + progress hairline */ + 6.0;
         let mut count = 0usize;
         for p in &state.providers {
             if matches!(p.status, crate::models::ProviderStatus::Disabled) {
@@ -223,9 +236,9 @@ impl UsageMonitorApp {
             let rows = p.buckets.len().min(2);
             // Card padding + header row (with emblem) + bucket rows + spacing
             let card_h = if rows == 0 {
-                38.0
+                34.0
             } else {
-                34.0 + (rows as f32) * 21.5
+                30.0 + (rows as f32) * 20.5
             };
             h += card_h + 6.0;
         }
@@ -292,20 +305,57 @@ impl UsageMonitorApp {
         }
     }
 
-    fn handle_tray_actions(&mut self, ctx: &egui::Context) {
-        self.tray.drain_updates();
+    fn current_tray_check_state(&self) -> TrayCheckState {
+        TrayCheckState {
+            visible: self.is_visible,
+            compact: self.config.compact_mode,
+            always_on_top: self.config.always_on_top,
+            click_through: self.config.click_through,
+            global_hotkey_enabled: self.config.global_hotkey_enabled,
+        }
+    }
 
+    fn copy_usage_summary(&mut self, ctx: &egui::Context) {
+        let snap = read_dashboard_snapshot(&self.state);
+        let now = chrono::Utc::now();
+        let mut lines = Vec::new();
+        for p in &snap.providers {
+            if matches!(p.status, crate::models::ProviderStatus::Disabled) {
+                continue;
+            }
+            if p.buckets.is_empty() {
+                continue;
+            }
+            let parts: Vec<String> = p
+                .buckets
+                .iter()
+                .map(|b| {
+                    format!(
+                        "{}: {:.0}% left (resets {})",
+                        b.label,
+                        b.remaining_percent,
+                        b.countdown_text(now)
+                    )
+                })
+                .collect();
+            lines.push(format!("{} — {}", p.provider.display_name(), parts.join(" | ")));
+        }
+        if lines.is_empty() {
+            self.push_toast(true, "No active usage limits to copy yet".to_string());
+        } else {
+            ctx.copy_text(lines.join("\n"));
+            self.push_toast(false, "Copied usage summary to clipboard".to_string());
+        }
+    }
+
+    fn handle_tray_actions(&mut self, ctx: &egui::Context) {
         while let Ok(action) = self.tray.action_rx.try_recv() {
             match action {
-                TrayAction::ShowOverlay => {
-                    self.is_visible = true;
-                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(ViewportCommand::Focus);
-                }
-                TrayAction::ToggleOverlay => {
-                    self.is_visible = !self.is_visible;
-                    ctx.send_viewport_cmd(ViewportCommand::Visible(self.is_visible));
-                    if self.is_visible {
+                TrayAction::SetVisible(visible) => {
+                    self.is_visible = visible;
+                    self.repaint_handle.set_visible(visible);
+                    ctx.send_viewport_cmd(ViewportCommand::Visible(visible));
+                    if visible {
                         ctx.send_viewport_cmd(ViewportCommand::Focus);
                     }
                 }
@@ -317,6 +367,10 @@ impl UsageMonitorApp {
                     self.save_and_broadcast_config(ctx);
                     self.apply_window_size_for_mode(ctx);
                 }
+                TrayAction::ToggleAlwaysOnTop => {
+                    self.config.always_on_top = !self.config.always_on_top;
+                    self.save_and_broadcast_config(ctx);
+                }
                 TrayAction::ToggleClickThrough => {
                     self.config.click_through = !self.config.click_through;
                     self.save_and_broadcast_config(ctx);
@@ -327,8 +381,11 @@ impl UsageMonitorApp {
                     };
                     self.push_toast(false, msg);
                 }
+                TrayAction::CopySummary => {
+                    self.copy_usage_summary(ctx);
+                }
                 TrayAction::ForceRefresh => {
-                    let _ = self.poller_tx.send(PollerCommand::ForceRefresh);
+                    // Already dispatched directly from the tray callback so it works when hidden too.
                     self.push_toast(false, "Refreshing usage limits…".to_string());
                 }
                 TrayAction::OpenSettings => {
@@ -432,42 +489,67 @@ impl eframe::App for UsageMonitorApp {
         self.handle_tray_actions(ctx);
         self.handle_auth_feedback();
         self.flush_debounced_config(self.allow_exit);
+        self.repaint_handle.set_visible(self.is_visible);
+        let check_state = self.current_tray_check_state();
+        self.tray.sync_check_states(check_state);
 
         // When hidden in the system tray, skip UI layout/rendering and schedule ZERO periodic
-        // repaints so idle CPU & GPU usage stays near 0%. Tray/poller events wake us on demand.
+        // repaints so idle CPU & GPU usage stays near 0%. Tray callbacks wake the OS window directly.
         if !self.is_visible {
             return;
         }
 
-        // Keyboard shortcuts when focused: F5 or Ctrl+R force refreshes; Esc returns to overlay.
-        let force_refresh_key = ctx.input(|i| {
-            i.key_pressed(egui::Key::F5)
-                || (i.modifiers.command && i.key_pressed(egui::Key::R))
+        // Keyboard shortcuts when focused: F5 / Ctrl+R refreshes; Ctrl+C copies summary; Esc goes back.
+        let (force_refresh_key, copy_summary_key) = ctx.input(|i| {
+            let refresh = i.key_pressed(egui::Key::F5)
+                || (i.modifiers.command && i.key_pressed(egui::Key::R));
+            let copy = self.active_view == ActiveView::Overlay
+                && i.modifiers.command
+                && i.key_pressed(egui::Key::C);
+            (refresh, copy)
         });
         if force_refresh_key {
             let _ = self.poller_tx.send(PollerCommand::ForceRefresh);
             self.push_toast(false, "Refreshing usage limits…".to_string());
         }
+        if copy_summary_key {
+            self.copy_usage_summary(ctx);
+        }
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && self.active_view != ActiveView::Overlay {
             self.active_view = ActiveView::Overlay;
         }
 
-        // Clear expired toast after 5 seconds.
+        // Clear expired toast after 5 seconds and expired scroll-opacity HUD pill.
         if let Some((created, _, _)) = &self.toast {
             if created.elapsed() > Duration::from_secs(5) {
                 self.toast = None;
             }
         }
+        if let Some(until) = self.opacity_hud_until {
+            if Instant::now() >= until {
+                self.opacity_hud_until = None;
+            }
+        }
 
         let palette = theme_palette(self.config.theme);
-        let alpha = (self.config.overlay_opacity.clamp(0.20, 0.98) * 255.0) as u8;
+        let pointer_inside = ctx.input(|i| i.pointer.hover_pos().is_some());
+        let base_opacity = self.config.overlay_opacity.clamp(0.20, 0.98);
+        let effective_opacity = if self.config.hover_brighten
+            && pointer_inside
+            && !self.config.click_through
+        {
+            base_opacity.max(0.95)
+        } else {
+            base_opacity
+        };
+        let alpha = (effective_opacity * 255.0) as u8;
         let bg_fill = Color32::from_rgba_unmultiplied(
             palette.bg_rgb.0,
             palette.bg_rgb.1,
             palette.bg_rgb.2,
             alpha,
         );
-        let border_alpha = ((self.config.overlay_opacity + 0.15).min(1.0) * 155.0) as u8;
+        let border_alpha = ((effective_opacity + 0.15).min(1.0) * 155.0) as u8;
         let border_color = if self.config.click_through {
             Color32::from_rgba_unmultiplied(56, 189, 248, 210)
         } else {
@@ -594,6 +676,9 @@ impl eframe::App for UsageMonitorApp {
 
         self.handle_window_resize(ctx);
         self.track_window_geometry(ctx);
+        self.repaint_handle.set_visible(self.is_visible);
+        let end_check = self.current_tray_check_state();
+        self.tray.sync_check_states(end_check);
 
         // Optional automated framebuffer capture (`--screenshot <raw_rgba_path>`)
         if let Some(target_path) = self.screenshot_path.clone() {
@@ -641,6 +726,8 @@ impl eframe::App for UsageMonitorApp {
         let repaint_delay = if snapshot.is_refreshing {
             // Smooth 30fps refresh spinner animation only while actively polling (~0.5s)
             Duration::from_millis(33)
+        } else if self.opacity_hud_until.is_some() {
+            Duration::from_millis(250)
         } else if self.toast.is_some()
             || self.config_dirty_since.is_some()
             || next_due_soon
@@ -757,6 +844,7 @@ impl UsageMonitorApp {
             if scroll_y.abs() > 1.0 {
                 let delta = if scroll_y > 0.0 { 0.04 } else { -0.04 };
                 self.config.overlay_opacity = (self.config.overlay_opacity + delta).clamp(0.25, 0.98);
+                self.opacity_hud_until = Some(Instant::now() + Duration::from_millis(1600));
                 self.mark_config_dirty();
             }
         }
@@ -768,6 +856,7 @@ impl UsageMonitorApp {
         let mut ctx_toggle_ct = false;
         let mut ctx_opacity: Option<f32> = None;
         let mut ctx_refresh = false;
+        let mut ctx_copy = false;
         let mut ctx_settings = false;
         let mut ctx_hide = false;
 
@@ -776,11 +865,15 @@ impl UsageMonitorApp {
                 ctx_refresh = true;
                 ui.close_menu();
             }
+            if ui.button("Copy Usage Summary (Ctrl+C)").clicked() {
+                ctx_copy = true;
+                ui.close_menu();
+            }
             if ui
                 .button(if self.config.compact_mode {
-                    "Switch to Expanded Dashboard"
+                    "✓ Compact HUD"
                 } else {
-                    "Switch to Compact HUD"
+                    "  Compact HUD"
                 })
                 .clicked()
             {
@@ -849,6 +942,9 @@ impl UsageMonitorApp {
 
         if ctx_refresh {
             let _ = self.poller_tx.send(PollerCommand::ForceRefresh);
+        }
+        if ctx_copy {
+            self.copy_usage_summary(ctx);
         }
         if ctx_toggle_compact {
             self.config.compact_mode = !self.config.compact_mode;
@@ -944,6 +1040,25 @@ impl UsageMonitorApp {
                                     .size(8.5)
                                     .strong()
                                     .color(Color32::from_rgb(125, 211, 252)),
+                            );
+                        });
+                } else if self.opacity_hud_until.is_some() {
+                    let pct = (self.config.overlay_opacity * 100.0).round() as u32;
+                    egui::Frame::NONE
+                        .fill(Color32::from_rgba_unmultiplied(56, 189, 248, 38))
+                        .stroke(Stroke::new(
+                            0.7_f32,
+                            Color32::from_rgba_unmultiplied(125, 211, 252, 95),
+                        ))
+                        .corner_radius(CornerRadius::same(4))
+                        .inner_margin(egui::Margin::symmetric(5, 1))
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(format!("Opacity {pct}%"))
+                                    .size(9.0)
+                                    .monospace()
+                                    .strong()
+                                    .color(Color32::from_rgb(186, 230, 253)),
                             );
                         });
                 }

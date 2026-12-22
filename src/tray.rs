@@ -1,18 +1,32 @@
-use crate::poller::SharedRepaintHandle;
-use std::sync::{mpsc, Arc, OnceLock};
-use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
-use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use crate::poller::{PollerCommand, SharedRepaintHandle};
+#[cfg(target_os = "windows")]
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use tokio::sync::mpsc::UnboundedSender;
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
-/// Actions emitted by the system tray icon, menu, or single-instance wakeup.
+/// Actions emitted by the system tray icon, menu, global hotkey, or single-instance IPC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
-    ShowOverlay,
-    ToggleOverlay,
+    SetVisible(bool),
     ToggleCompact,
+    ToggleAlwaysOnTop,
     ToggleClickThrough,
+    CopySummary,
     ForceRefresh,
     OpenSettings,
     Quit,
+}
+
+/// Current checkmark & hotkey states mirrored onto the system tray thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrayCheckState {
+    pub visible: bool,
+    pub compact: bool,
+    pub always_on_top: bool,
+    pub click_through: bool,
+    pub global_hotkey_enabled: bool,
 }
 
 /// Live visual payload sent from the background poller to update the tray icon & tooltip.
@@ -25,6 +39,25 @@ pub struct TrayUpdate {
     pub low_alert: bool,
 }
 
+/// Sender that delivers `TrayUpdate`s to the dedicated tray thread and wakes its OS message loop
+/// immediately so the dynamic icon & tooltip update even while the overlay window is hidden.
+#[derive(Clone)]
+pub struct TrayUpdateSender {
+    tx: mpsc::Sender<TrayUpdate>,
+    #[cfg(target_os = "windows")]
+    thread_id: Arc<AtomicU32>,
+}
+
+impl TrayUpdateSender {
+    pub fn send(&self, update: TrayUpdate) {
+        let _ = self.tx.send(update);
+        #[cfg(target_os = "windows")]
+        {
+            win32_tray::wake_thread(self.thread_id.load(Ordering::Relaxed));
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct IconSignature {
     bar_ends: [u8; 3],
@@ -32,118 +65,238 @@ struct IconSignature {
     low_alert: bool,
 }
 
-/// Platform handle keeping the tray icon alive for the lifetime of the app.
+struct CheckItems {
+    show_overlay: CheckMenuItem,
+    compact_hud: CheckMenuItem,
+    always_on_top: CheckMenuItem,
+    click_through: CheckMenuItem,
+}
+
+impl CheckItems {
+    fn apply(&self, state: TrayCheckState) {
+        self.show_overlay.set_checked(state.visible);
+        self.compact_hud.set_checked(state.compact);
+        self.always_on_top.set_checked(state.always_on_top);
+        self.click_through.set_checked(state.click_through);
+    }
+}
+
+/// Platform handle for syncing checkmarks and receiving tray/hotkey actions.
 pub struct TrayController {
-    #[cfg(not(target_os = "linux"))]
-    tray_icon: Option<TrayIcon>,
+    check_tx: mpsc::Sender<TrayCheckState>,
+    #[cfg(target_os = "windows")]
+    thread_id: Arc<AtomicU32>,
+    last_check_state: TrayCheckState,
     pub action_rx: mpsc::Receiver<TrayAction>,
     pub action_tx: mpsc::Sender<TrayAction>,
-    #[cfg(not(target_os = "linux"))]
-    update_rx: mpsc::Receiver<TrayUpdate>,
-    #[cfg(not(target_os = "linux"))]
-    last_tooltip: String,
-    #[cfg(not(target_os = "linux"))]
-    last_icon_sig: Option<IconSignature>,
+    pub update_sender: TrayUpdateSender,
 }
 
 impl TrayController {
-    /// Apply any pending tray tooltip and dynamic icon updates, skipping redundant OS calls
-    /// when the rendered bar pixels or tooltip text have not changed.
-    pub fn drain_updates(&mut self) {
-        #[cfg(not(target_os = "linux"))]
+    /// Synchronize native checkmarks (and Windows global hotkey registration) whenever state changes.
+    /// No-ops immediately (0 OS calls) when unchanged.
+    pub fn sync_check_states(&mut self, state: TrayCheckState) {
+        if self.last_check_state == state {
+            return;
+        }
+        self.last_check_state = state;
+        let _ = self.check_tx.send(state);
+        #[cfg(target_os = "windows")]
         {
-            let mut latest: Option<TrayUpdate> = None;
-            while let Ok(upd) = self.update_rx.try_recv() {
-                latest = Some(upd);
-            }
-            if let (Some(upd), Some(icon)) = (latest, self.tray_icon.as_ref()) {
-                if upd.tooltip != self.last_tooltip {
-                    let _ = icon.set_tooltip(Some(&upd.tooltip));
-                    self.last_tooltip = upd.tooltip;
-                }
-                let sig = compute_icon_signature(&upd.levels, upd.low_alert);
-                if self.last_icon_sig != Some(sig) {
-                    if let Ok(bitmap) = render_tray_icon_from_sig(sig) {
-                        let _ = icon.set_icon(Some(bitmap));
-                        self.last_icon_sig = Some(sig);
-                    }
-                }
-            }
+            win32_tray::wake_thread(self.thread_id.load(Ordering::Relaxed));
         }
     }
 }
 
 struct MenuIds {
-    toggle_overlay: MenuId,
-    toggle_compact: MenuId,
-    toggle_click_through: MenuId,
+    show_overlay: MenuId,
+    compact_hud: MenuId,
+    always_on_top: MenuId,
+    click_through: MenuId,
+    copy_summary: MenuId,
     force_refresh: MenuId,
     settings: MenuId,
     quit: MenuId,
 }
 
-fn build_menu() -> (Menu, MenuIds) {
+fn build_menu(initial: TrayCheckState) -> (Menu, MenuIds, CheckItems) {
     let menu = Menu::new();
-    let toggle_overlay = MenuItem::new("Show / Hide Overlay", true, None);
-    let toggle_compact = MenuItem::new("Toggle Compact HUD", true, None);
-    let toggle_click_through = MenuItem::new("Toggle Click-Through", true, None);
+    let show_overlay = CheckMenuItem::new("Show Overlay", true, initial.visible, None);
+    let compact_hud = CheckMenuItem::new("Compact HUD", true, initial.compact, None);
+    let always_on_top = CheckMenuItem::new("Always on Top", true, initial.always_on_top, None);
+    let click_through = CheckMenuItem::new("Click-Through", true, initial.click_through, None);
+    let copy_summary = MenuItem::new("Copy Usage Summary", true, None);
     let force_refresh = MenuItem::new("Force Refresh Now", true, None);
     let settings = MenuItem::new("Settings & Accounts", true, None);
     let quit = MenuItem::new("Quit AI Usage Monitor", true, None);
 
     let ids = MenuIds {
-        toggle_overlay: toggle_overlay.id().clone(),
-        toggle_compact: toggle_compact.id().clone(),
-        toggle_click_through: toggle_click_through.id().clone(),
+        show_overlay: show_overlay.id().clone(),
+        compact_hud: compact_hud.id().clone(),
+        always_on_top: always_on_top.id().clone(),
+        click_through: click_through.id().clone(),
+        copy_summary: copy_summary.id().clone(),
         force_refresh: force_refresh.id().clone(),
         settings: settings.id().clone(),
         quit: quit.id().clone(),
     };
 
-    let _ = menu.append(&toggle_overlay);
-    let _ = menu.append(&toggle_compact);
-    let _ = menu.append(&toggle_click_through);
+    let _ = menu.append(&show_overlay);
+    let _ = menu.append(&compact_hud);
+    let _ = menu.append(&always_on_top);
+    let _ = menu.append(&click_through);
     let _ = menu.append(&PredefinedMenuItem::separator());
     let _ = menu.append(&force_refresh);
+    let _ = menu.append(&copy_summary);
     let _ = menu.append(&settings);
     let _ = menu.append(&PredefinedMenuItem::separator());
     let _ = menu.append(&quit);
 
-    (menu, ids)
+    let items = CheckItems {
+        show_overlay,
+        compact_hud,
+        always_on_top,
+        click_through,
+    };
+
+    (menu, ids, items)
 }
 
-/// Initialize the cross-platform system tray.
-/// - On Windows: builds `TrayIcon` on the main thread so winit's Win32 message loop dispatches tray messages.
-/// - On Linux: spawns a dedicated GTK thread for AppIndicator / StatusNotifierItem.
+static TRAY_POLLER_TX: OnceLock<Mutex<Option<UnboundedSender<PollerCommand>>>> = OnceLock::new();
+
+/// Attach the background poller channel so tray "Force Refresh Now" works even while hidden.
+pub fn attach_poller_sender(tx: UnboundedSender<PollerCommand>) {
+    let slot = TRAY_POLLER_TX.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = slot.lock() {
+        *guard = Some(tx);
+    }
+}
+
+/// Trigger a ForceRefresh directly on the background poller (used by tray menu & `--refresh` IPC).
+pub fn trigger_poller_refresh() {
+    if let Some(slot) = TRAY_POLLER_TX.get() {
+        if let Ok(guard) = slot.lock() {
+            if let Some(tx) = guard.as_ref() {
+                let _ = tx.send(PollerCommand::ForceRefresh);
+            }
+        }
+    }
+}
+
+/// Initialize the cross-platform system tray on a lightweight dedicated event thread so
+/// dynamic tray icon, tooltip, checkmarks, and global hotkey (`Ctrl+Alt+U` on Windows)
+/// remain 100% live even while the overlay window is hidden.
 pub fn init_tray(
     repaint: Arc<SharedRepaintHandle>,
-    update_rx: mpsc::Receiver<TrayUpdate>,
+    initial_checks: TrayCheckState,
 ) -> TrayController {
     let (action_tx, action_rx) = mpsc::channel::<TrayAction>();
+    let (check_tx, check_rx) = mpsc::channel::<TrayCheckState>();
+    let (update_tx, update_rx) = mpsc::channel::<TrayUpdate>();
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
     {
-        let (menu, ids) = build_menu();
-        let initial_sig = compute_icon_signature(&[None, None, None], false);
-        let tray_icon = match render_tray_icon_from_sig(initial_sig) {
-            Ok(icon) => TrayIconBuilder::new()
-                .with_menu(Box::new(menu))
-                .with_tooltip("AI Usage Monitor — Starting…")
-                .with_icon(icon)
-                .build()
-                .ok(),
-            Err(_) => None,
+        let thread_id = Arc::new(AtomicU32::new(0));
+        let tid_clone = thread_id.clone();
+        let action_tx_clone = action_tx.clone();
+        let repaint_clone = repaint.clone();
+
+        let _ = std::thread::Builder::new()
+            .name("win32-tray".to_string())
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let my_tid = win32_tray::current_thread_id();
+                tid_clone.store(my_tid, Ordering::Release);
+
+                let (menu, ids, check_items) = build_menu(initial_checks);
+                let initial_sig = compute_icon_signature(&[None, None, None], false);
+                let tray_icon = match render_tray_icon_from_sig(initial_sig) {
+                    Ok(icon) => TrayIconBuilder::new()
+                        .with_menu(Box::new(menu))
+                        .with_tooltip("AI Usage Monitor — Starting…")
+                        .with_icon(icon)
+                        .build()
+                        .ok(),
+                    Err(_) => None,
+                };
+
+                spawn_event_forwarders(ids, action_tx_clone.clone(), repaint_clone.clone());
+
+                let mut hotkey_registered = false;
+                if initial_checks.global_hotkey_enabled {
+                    hotkey_registered = win32_tray::register_toggle_hotkey();
+                }
+
+                let mut last_tooltip = String::new();
+                let mut last_sig = Some(initial_sig);
+
+                // Kernel-blocking Win32 message loop: 0.0% idle CPU, instant wake on tray clicks,
+                // Ctrl+Alt+U hotkey, or WM_APP_SYNC updates from the poller/UI.
+                win32_tray::run_message_loop(
+                    || {
+                        // Ctrl+Alt+U pressed anywhere in Windows
+                        let want_show = !repaint_clone.is_visible();
+                        let _ = action_tx_clone.send(TrayAction::SetVisible(want_show));
+                        if want_show {
+                            repaint_clone.wake_and_show_window();
+                        } else {
+                            repaint_clone.request_repaint();
+                        }
+                    },
+                    || {
+                        // Drain checkmark & hotkey updates
+                        let mut latest_check: Option<TrayCheckState> = None;
+                        while let Ok(st) = check_rx.try_recv() {
+                            latest_check = Some(st);
+                        }
+                        if let Some(st) = latest_check {
+                            check_items.apply(st);
+                            if st.global_hotkey_enabled && !hotkey_registered {
+                                hotkey_registered = win32_tray::register_toggle_hotkey();
+                            } else if !st.global_hotkey_enabled && hotkey_registered {
+                                win32_tray::unregister_toggle_hotkey();
+                                hotkey_registered = false;
+                            }
+                        }
+
+                        // Drain live tooltip & dynamic 3-bar icon updates (works even while hidden!)
+                        let mut latest_upd: Option<TrayUpdate> = None;
+                        while let Ok(upd) = update_rx.try_recv() {
+                            latest_upd = Some(upd);
+                        }
+                        if let (Some(upd), Some(icon)) = (latest_upd, tray_icon.as_ref()) {
+                            if upd.tooltip != last_tooltip {
+                                let _ = icon.set_tooltip(Some(&upd.tooltip));
+                                last_tooltip = upd.tooltip;
+                            }
+                            let sig = compute_icon_signature(&upd.levels, upd.low_alert);
+                            if last_sig != Some(sig) {
+                                if let Ok(bitmap) = render_tray_icon_from_sig(sig) {
+                                    let _ = icon.set_icon(Some(bitmap));
+                                    last_sig = Some(sig);
+                                }
+                            }
+                        }
+                    },
+                );
+
+                if hotkey_registered {
+                    win32_tray::unregister_toggle_hotkey();
+                }
+            });
+
+        let update_sender = TrayUpdateSender {
+            tx: update_tx,
+            thread_id: thread_id.clone(),
         };
 
-        spawn_event_forwarders(ids, action_tx.clone(), repaint);
-
         TrayController {
-            tray_icon,
+            check_tx,
+            thread_id,
+            last_check_state: initial_checks,
             action_rx,
             action_tx,
-            update_rx,
-            last_tooltip: String::new(),
-            last_icon_sig: Some(initial_sig),
+            update_sender,
         }
     }
 
@@ -151,69 +304,185 @@ pub fn init_tray(
     {
         let action_tx_clone = action_tx.clone();
         let repaint_clone = repaint.clone();
-        std::thread::spawn(move || {
-            if gtk::init().is_err() {
-                tracing::warn!("Failed to initialize GTK for Linux system tray");
-                return;
-            }
-            let (menu, ids) = build_menu();
-            let initial_sig = compute_icon_signature(&[None, None, None], false);
-            let icon = match render_tray_icon_from_sig(initial_sig) {
-                Ok(i) => i,
-                Err(_) => return,
-            };
-            let tray_icon = match TrayIconBuilder::new()
-                .with_menu(Box::new(menu))
-                .with_tooltip("AI Usage Monitor — Starting…")
-                .with_icon(icon)
-                .build()
-            {
-                Ok(t) => t,
-                Err(err) => {
-                    tracing::warn!("Failed to build Linux tray icon: {err}");
+        let _ = std::thread::Builder::new()
+            .name("gtk-tray".to_string())
+            .spawn(move || {
+                if gtk::init().is_err() {
+                    tracing::warn!("Failed to initialize GTK for Linux system tray");
                     return;
                 }
-            };
-
-            spawn_event_forwarders(ids, action_tx_clone, repaint_clone);
-
-            let mut last_tooltip = String::new();
-            let mut last_sig = Some(initial_sig);
-
-            // Periodically drain tooltip & dynamic icon updates on the GTK main loop.
-            gtk::glib::timeout_add_local(std::time::Duration::from_millis(500), move || {
-                let mut latest: Option<TrayUpdate> = None;
-                while let Ok(upd) = update_rx.try_recv() {
-                    latest = Some(upd);
-                }
-                if let Some(upd) = latest {
-                    if upd.tooltip != last_tooltip {
-                        let _ = tray_icon.set_tooltip(Some(&upd.tooltip));
-                        last_tooltip = upd.tooltip;
+                let (menu, ids, check_items) = build_menu(initial_checks);
+                let initial_sig = compute_icon_signature(&[None, None, None], false);
+                let icon = match render_tray_icon_from_sig(initial_sig) {
+                    Ok(i) => i,
+                    Err(_) => return,
+                };
+                let tray_icon = match TrayIconBuilder::new()
+                    .with_menu(Box::new(menu))
+                    .with_tooltip("AI Usage Monitor — Starting…")
+                    .with_icon(icon)
+                    .build()
+                {
+                    Ok(t) => t,
+                    Err(err) => {
+                        tracing::warn!("Failed to build Linux tray icon: {err}");
+                        return;
                     }
-                    let sig = compute_icon_signature(&upd.levels, upd.low_alert);
-                    if last_sig != Some(sig) {
-                        if let Ok(bitmap) = render_tray_icon_from_sig(sig) {
-                            let _ = tray_icon.set_icon(Some(bitmap));
-                            last_sig = Some(sig);
+                };
+
+                spawn_event_forwarders(ids, action_tx_clone, repaint_clone);
+
+                let mut last_tooltip = String::new();
+                let mut last_sig = Some(initial_sig);
+
+                gtk::glib::timeout_add_local(std::time::Duration::from_millis(250), move || {
+                    let mut latest_check: Option<TrayCheckState> = None;
+                    while let Ok(st) = check_rx.try_recv() {
+                        latest_check = Some(st);
+                    }
+                    if let Some(st) = latest_check {
+                        check_items.apply(st);
+                    }
+
+                    let mut latest: Option<TrayUpdate> = None;
+                    while let Ok(upd) = update_rx.try_recv() {
+                        latest = Some(upd);
+                    }
+                    if let Some(upd) = latest {
+                        if upd.tooltip != last_tooltip {
+                            let _ = tray_icon.set_tooltip(Some(&upd.tooltip));
+                            last_tooltip = upd.tooltip;
+                        }
+                        let sig = compute_icon_signature(&upd.levels, upd.low_alert);
+                        if last_sig != Some(sig) {
+                            if let Ok(bitmap) = render_tray_icon_from_sig(sig) {
+                                let _ = tray_icon.set_icon(Some(bitmap));
+                                last_sig = Some(sig);
+                            }
                         }
                     }
-                }
-                gtk::glib::ControlFlow::Continue
+                    gtk::glib::ControlFlow::Continue
+                });
+
+                gtk::main();
             });
 
-            gtk::main();
-        });
-
         TrayController {
+            check_tx,
+            last_check_state: initial_checks,
             action_rx,
             action_tx,
+            update_sender: TrayUpdateSender { tx: update_tx },
+        }
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        let _ = (repaint, check_rx, update_rx);
+        TrayController {
+            check_tx,
+            last_check_state: initial_checks,
+            action_rx,
+            action_tx,
+            update_sender: TrayUpdateSender { tx: update_tx },
         }
     }
 }
 
-/// Register direct zero-thread event callbacks for tray menu & left-click events
-/// (eliminates 2 idle background OS threads and their stack allocations).
+#[cfg(target_os = "windows")]
+mod win32_tray {
+    const WM_HOTKEY: u32 = 0x0312;
+    const WM_APP_SYNC: u32 = 0x8001;
+    const HOTKEY_ID: i32 = 1;
+    const MOD_ALT: u32 = 0x0001;
+    const MOD_CONTROL: u32 = 0x0002;
+    const MOD_NOREPEAT: u32 = 0x4000;
+    const VK_U: u32 = 0x55;
+
+    #[repr(C)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+
+    #[repr(C)]
+    struct Msg {
+        hwnd: isize,
+        message: u32,
+        wparam: usize,
+        lparam: isize,
+        time: u32,
+        pt: Point,
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetMessageW(msg: *mut Msg, hwnd: isize, min: u32, max: u32) -> i32;
+        fn TranslateMessage(msg: *const Msg) -> i32;
+        fn DispatchMessageW(msg: *const Msg) -> isize;
+        fn PostThreadMessageW(thread_id: u32, msg: u32, wparam: usize, lparam: isize) -> i32;
+        fn RegisterHotKey(hwnd: isize, id: i32, fs_modifiers: u32, vk: u32) -> i32;
+        fn UnregisterHotKey(hwnd: isize, id: i32) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThreadId() -> u32;
+    }
+
+    pub fn current_thread_id() -> u32 {
+        unsafe { GetCurrentThreadId() }
+    }
+
+    pub fn wake_thread(tid: u32) {
+        if tid != 0 {
+            unsafe {
+                PostThreadMessageW(tid, WM_APP_SYNC, 0, 0);
+            }
+        }
+    }
+
+    pub fn register_toggle_hotkey() -> bool {
+        unsafe { RegisterHotKey(0, HOTKEY_ID, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_U) != 0 }
+    }
+
+    pub fn unregister_toggle_hotkey() {
+        unsafe {
+            UnregisterHotKey(0, HOTKEY_ID);
+        }
+    }
+
+    pub fn run_message_loop(mut on_hotkey: impl FnMut(), mut on_sync: impl FnMut()) {
+        // Drain any updates that arrived before GetMessageW started blocking.
+        on_sync();
+        let mut msg = Msg {
+            hwnd: 0,
+            message: 0,
+            wparam: 0,
+            lparam: 0,
+            time: 0,
+            pt: Point { x: 0, y: 0 },
+        };
+        loop {
+            let ret = unsafe { GetMessageW(&mut msg, 0, 0, 0) };
+            if ret <= 0 {
+                break;
+            }
+            if msg.message == WM_HOTKEY && msg.wparam == HOTKEY_ID as usize {
+                on_hotkey();
+            } else if msg.message == WM_APP_SYNC {
+                on_sync();
+            } else {
+                unsafe {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+        }
+    }
+}
+
+/// Register direct zero-thread event callbacks for tray menu & left-click events.
 fn spawn_event_forwarders(
     ids: MenuIds,
     action_tx: mpsc::Sender<TrayAction>,
@@ -222,12 +491,16 @@ fn spawn_event_forwarders(
     let menu_tx = action_tx.clone();
     let menu_repaint = repaint.clone();
     MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
-        let action = if event.id == ids.toggle_overlay {
-            Some(TrayAction::ToggleOverlay)
-        } else if event.id == ids.toggle_compact {
+        let action = if event.id == ids.show_overlay {
+            Some(TrayAction::SetVisible(!menu_repaint.is_visible()))
+        } else if event.id == ids.compact_hud {
             Some(TrayAction::ToggleCompact)
-        } else if event.id == ids.toggle_click_through {
+        } else if event.id == ids.always_on_top {
+            Some(TrayAction::ToggleAlwaysOnTop)
+        } else if event.id == ids.click_through {
             Some(TrayAction::ToggleClickThrough)
+        } else if event.id == ids.copy_summary {
+            Some(TrayAction::CopySummary)
         } else if event.id == ids.force_refresh {
             Some(TrayAction::ForceRefresh)
         } else if event.id == ids.settings {
@@ -239,8 +512,27 @@ fn spawn_event_forwarders(
         };
 
         if let Some(act) = action {
+            if act == TrayAction::ForceRefresh {
+                trigger_poller_refresh();
+            }
+
             let _ = menu_tx.send(act);
-            menu_repaint.request_repaint();
+
+            match act {
+                TrayAction::SetVisible(true) | TrayAction::OpenSettings => {
+                    menu_repaint.wake_and_show_window();
+                }
+                TrayAction::Quit => {
+                    menu_repaint.wake_for_shutdown();
+                    std::thread::spawn(|| {
+                        std::thread::sleep(std::time::Duration::from_millis(450));
+                        std::process::exit(0);
+                    });
+                }
+                _ => {
+                    menu_repaint.request_repaint();
+                }
+            }
         }
     }));
 
@@ -251,8 +543,13 @@ fn spawn_event_forwarders(
             ..
         } = event
         {
-            let _ = action_tx.send(TrayAction::ToggleOverlay);
-            repaint.request_repaint();
+            let want_show = !repaint.is_visible();
+            let _ = action_tx.send(TrayAction::SetVisible(want_show));
+            if want_show {
+                repaint.wake_and_show_window();
+            } else {
+                repaint.request_repaint();
+            }
         }
     }));
 }
@@ -305,7 +602,6 @@ fn rasterize_base_tile(border_rgb: (u8, u8, u8)) -> Vec<u8> {
         }
     }
 
-    // Pre-paint empty track background for all 3 rows
     for &(y0, y1) in &ROW_RANGES {
         for y in y0..=y1 {
             for x in BAR_START..=BAR_END {
@@ -330,11 +626,11 @@ fn compute_icon_signature(levels: &[Option<f64>; 3], low_alert: bool) -> IconSig
             let filled = ((clamped / 100.0) * BAR_WIDTH).round() as usize;
             bar_ends[i] = (BAR_START + filled).min(BAR_END + 1) as u8;
             color_tiers[i] = if clamped <= 15.0 {
-                3 // critical red
+                3
             } else if clamped <= 35.0 {
-                2 // warning amber
+                2
             } else {
-                1 // provider accent
+                1
             };
         }
     }

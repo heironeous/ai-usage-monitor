@@ -69,6 +69,10 @@ pub struct AppConfig {
     pub show_sparklines: bool,
     /// Show a subtle "Best headroom" provider recommendation pill in the footer.
     pub show_best_headroom: bool,
+    /// Smoothly brighten overlay opacity while hovered for effortless reading.
+    pub hover_brighten: bool,
+    /// Enable the system-wide Ctrl+Alt+U hotkey (Windows) to toggle the overlay.
+    pub global_hotkey_enabled: bool,
     /// Color theme preset for the overlay.
     pub theme: OverlayTheme,
     /// Launch AI Usage Monitor automatically on OS login.
@@ -116,6 +120,8 @@ impl Default for AppConfig {
             notify_on_reset: true,
             show_sparklines: true,
             show_best_headroom: true,
+            hover_brighten: true,
+            global_hotkey_enabled: true,
             theme: OverlayTheme::Obsidian,
             start_on_login: false,
             providers: ProvidersConfig::default(),

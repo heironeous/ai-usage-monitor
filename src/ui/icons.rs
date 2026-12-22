@@ -132,18 +132,23 @@ pub fn paint_provider_emblem(ui: &mut Ui, provider: ProviderId, size: f32, accen
     let c = rect.center();
     let r = size * 0.5;
 
-    // Soft tinted circular backdrop with subtle luminous rim
+    // Soft ambient radial glow + tinted circular backdrop with subtle luminous rim
+    painter.circle_filled(
+        c,
+        r * 1.42,
+        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 16),
+    );
     painter.circle_filled(
         c,
         r,
-        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 36),
+        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 40),
     );
     painter.circle_stroke(
         c,
         r - 0.4,
         Stroke::new(
             0.9_f32,
-            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 110),
+            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 120),
         ),
     );
 
@@ -215,17 +220,87 @@ pub fn paint_provider_emblem(ui: &mut Ui, provider: ProviderId, size: f32, accen
 
 /// Paint a crisp 1px top specular highlight strictly inside the flat segment of a rounded glass card.
 pub fn paint_top_specular_sheen(painter: &egui::Painter, rect: Rect, corner_radius: f32, alpha: u8) {
+    paint_tinted_specular_sheen(painter, rect, corner_radius, Color32::WHITE, alpha);
+}
+
+/// Paint a crisp 1px top specular highlight subtly tinted toward a provider accent color.
+pub fn paint_tinted_specular_sheen(
+    painter: &egui::Painter,
+    rect: Rect,
+    corner_radius: f32,
+    tint: Color32,
+    alpha: u8,
+) {
     let inset = corner_radius + 1.5;
     if rect.width() <= inset * 2.0 + 4.0 {
         return;
     }
+    let mix = |c: u8| ((255u16 * 2 + c as u16) / 3) as u8;
+    let sheen_col = Color32::from_rgba_unmultiplied(mix(tint.r()), mix(tint.g()), mix(tint.b()), alpha);
     painter.line_segment(
         [
             pos2(rect.left() + inset, rect.top() + 1.2),
             pos2(rect.right() - inset, rect.top() + 1.2),
         ],
-        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, alpha)),
+        Stroke::new(1.0_f32, sheen_col),
     );
+}
+
+/// Draw a tiny vector chevron (`▾` when expanded, `▸` when collapsed) for collapsible provider cards.
+pub fn paint_chevron(ui: &mut Ui, collapsed: bool, color: Color32) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(10.0, 12.0), Sense::click());
+    let c = rect.center();
+    let fg = if resp.hovered() {
+        Color32::from_rgb(241, 245, 249)
+    } else {
+        color
+    };
+    let stroke = Stroke::new(1.3_f32, fg);
+    let painter = ui.painter();
+    if collapsed {
+        painter.line_segment([pos2(c.x - 1.5, c.y - 3.0), pos2(c.x + 2.0, c.y)], stroke);
+        painter.line_segment([pos2(c.x + 2.0, c.y), pos2(c.x - 1.5, c.y + 3.0)], stroke);
+    } else {
+        painter.line_segment([pos2(c.x - 3.0, c.y - 1.5), pos2(c.x, c.y + 2.0)], stroke);
+        painter.line_segment([pos2(c.x, c.y + 2.0), pos2(c.x + 3.0, c.y - 1.5)], stroke);
+    }
+    resp
+}
+
+/// Draw a tiny crisp vector refresh button for an individual provider card header.
+pub fn card_refresh_button(ui: &mut Ui, tooltip: &str) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(18.0, 17.0), Sense::click());
+    let hovered = resp.hovered();
+    let bg = if hovered {
+        Color32::from_rgba_unmultiplied(148, 163, 184, 52)
+    } else {
+        Color32::from_rgba_unmultiplied(148, 163, 184, 20)
+    };
+    let fg = if hovered {
+        Color32::from_rgb(241, 245, 249)
+    } else {
+        Color32::from_rgb(160, 174, 192)
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(5), bg);
+
+    let c = rect.center();
+    let stroke = Stroke::new(1.15_f32, fg);
+    draw_arc(painter, c, 3.6, 0.4, TAU - 0.65, 12, stroke);
+    let tip_angle = TAU - 0.65;
+    let tip = pos2(c.x + 3.6 * tip_angle.cos(), c.y + 3.6 * tip_angle.sin());
+    let back1 = tip_angle - 2.3;
+    let back2 = tip_angle - 0.85;
+    painter.line_segment(
+        [tip, pos2(tip.x + 2.2 * back1.cos(), tip.y + 2.2 * back1.sin())],
+        stroke,
+    );
+    painter.line_segment(
+        [tip, pos2(tip.x + 2.2 * back2.cos(), tip.y + 2.2 * back2.sin())],
+        stroke,
+    );
+
+    resp.on_hover_text(tooltip)
 }
 
 fn draw_arc(

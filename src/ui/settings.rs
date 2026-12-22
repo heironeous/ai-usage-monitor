@@ -64,16 +64,18 @@ pub fn render(app: &mut UsageMonitorApp, ctx: &egui::Context, ui: &mut egui::Ui)
             ui.add_space(7.0);
             section_card(ui, palette, "Overlay Appearance & Position", |ui| {
                 ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(5.0, 5.0);
                     ui.label("Theme:");
                     for theme in OverlayTheme::ALL {
                         let selected = app.config.theme == theme;
-                        if ui.selectable_label(selected, theme.display_name()).clicked() {
+                        if theme_swatch_chip(ui, theme, selected).clicked() {
                             app.config.theme = theme;
                             changed = true;
                         }
                     }
                 });
 
+                ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.label("Opacity:");
                     if ui
@@ -87,20 +89,21 @@ pub fn render(app: &mut UsageMonitorApp, ctx: &egui::Context, ui: &mut egui::Ui)
                     }
                 });
 
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("Snap to corner:");
-                    if ui.small_button("↖ TL").clicked() {
-                        snap_target = Some(ScreenCorner::TopLeft);
-                    }
-                    if ui.small_button("↗ TR").clicked() {
-                        snap_target = Some(ScreenCorner::TopRight);
-                    }
-                    if ui.small_button("↙ BL").clicked() {
-                        snap_target = Some(ScreenCorner::BottomLeft);
-                    }
-                    if ui.small_button("↘ BR").clicked() {
-                        snap_target = Some(ScreenCorner::BottomRight);
-                    }
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label("Snap to corner:");
+                        ui.label(
+                            egui::RichText::new("Click any screen quadrant")
+                                .size(9.5)
+                                .color(palette.text_muted),
+                        );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if let Some(corner) = corner_picker_widget(ui, palette) {
+                            snap_target = Some(corner);
+                        }
+                    });
                 });
 
                 ui.add_space(3.0);
@@ -135,6 +138,16 @@ pub fn render(app: &mut UsageMonitorApp, ctx: &egui::Context, ui: &mut egui::Ui)
                     .checkbox(
                         &mut app.config.show_best_headroom,
                         "Show best-headroom recommendation",
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+
+                if ui
+                    .checkbox(
+                        &mut app.config.hover_brighten,
+                        "Auto-brighten overlay when hovered",
                     )
                     .changed()
                 {
@@ -209,6 +222,17 @@ pub fn render(app: &mut UsageMonitorApp, ctx: &egui::Context, ui: &mut egui::Ui)
                             app.push_toast(true, format!("Startup setting failed: {err}"));
                         }
                     }
+                }
+
+                #[cfg(target_os = "windows")]
+                if ui
+                    .checkbox(
+                        &mut app.config.global_hotkey_enabled,
+                        "Global shortcut (Ctrl+Alt+U) to show/hide overlay",
+                    )
+                    .changed()
+                {
+                    changed = true;
                 }
 
                 if ui
@@ -340,7 +364,7 @@ pub fn render(app: &mut UsageMonitorApp, ctx: &egui::Context, ui: &mut egui::Ui)
             ui.add(
                 egui::Label::new(
                     egui::RichText::new(
-                        "Tips: Right-click header for quick menu · Double-click header for Compact HUD · Scroll header for opacity.",
+                        "Shortcuts: Ctrl+Alt+U toggle overlay · F5 refresh · Ctrl+C copy summary · Right-click header for quick menu · CLI: --toggle / --refresh.",
                     )
                     .size(9.5)
                     .color(Color32::from_rgb(100, 116, 139)),
@@ -458,4 +482,179 @@ fn section_heading(ui: &mut egui::Ui, text: &str, palette: ThemePalette) {
             .color(palette.text_muted),
     );
     ui.add_space(4.0);
+}
+
+/// Clickable theme chip with a painted dual-tone color swatch preview.
+fn theme_swatch_chip(ui: &mut egui::Ui, theme: OverlayTheme, selected: bool) -> egui::Response {
+    let p = theme_palette(theme);
+    let label = theme.display_name();
+    let galley = ui.painter().layout_no_wrap(
+        label.to_string(),
+        egui::FontId::proportional(10.5),
+        if selected {
+            Color32::from_rgb(241, 245, 249)
+        } else {
+            Color32::from_rgb(186, 198, 216)
+        },
+    );
+    let desired = egui::vec2(galley.size().x + 24.0, 21.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    let bg = if selected {
+        Color32::from_rgba_unmultiplied(56, 189, 248, 52)
+    } else if resp.hovered() {
+        Color32::from_rgba_unmultiplied(148, 163, 184, 38)
+    } else {
+        Color32::from_rgba_unmultiplied(15, 23, 42, 130)
+    };
+    let border = if selected {
+        Color32::from_rgb(125, 211, 252)
+    } else if resp.hovered() {
+        Color32::from_rgba_unmultiplied(148, 163, 184, 110)
+    } else {
+        Color32::from_rgba_unmultiplied(148, 163, 184, 48)
+    };
+
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        CornerRadius::same(6),
+        bg,
+        Stroke::new(if selected { 1.1_f32 } else { 0.8_f32 }, border),
+        egui::StrokeKind::Inside,
+    );
+
+    // 10x10 dual-tone theme swatch preview
+    let swatch_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + 10.5, rect.center().y),
+        egui::vec2(10.0, 10.0),
+    );
+    painter.rect(
+        swatch_rect,
+        CornerRadius::same(3),
+        Color32::from_rgb(p.bg_rgb.0, p.bg_rgb.1, p.bg_rgb.2),
+        Stroke::new(1.0_f32, Color32::from_rgb(p.border_rgb.0, p.border_rgb.1, p.border_rgb.2)),
+        egui::StrokeKind::Inside,
+    );
+    painter.circle_filled(
+        swatch_rect.center(),
+        2.0,
+        Color32::from_rgb(p.border_rgb.0, p.border_rgb.1, p.border_rgb.2),
+    );
+
+    let text_pos = egui::pos2(
+        swatch_rect.right() + 5.0,
+        rect.center().y - galley.size().y * 0.5,
+    );
+    painter.galley(text_pos, galley, Color32::WHITE);
+    resp
+}
+
+/// Interactive 2x2 mini-monitor screen corner picker widget.
+fn corner_picker_widget(ui: &mut egui::Ui, palette: ThemePalette) -> Option<ScreenCorner> {
+    let monitor_size = egui::vec2(72.0, 44.0);
+    let (rect, _) = ui.allocate_exact_size(monitor_size, egui::Sense::hover());
+    let painter = ui.painter();
+
+    // Outer mini-monitor bezel
+    painter.rect(
+        rect,
+        CornerRadius::same(6),
+        Color32::from_rgba_unmultiplied(8, 12, 22, 200),
+        Stroke::new(
+            1.0_f32,
+            Color32::from_rgba_unmultiplied(
+                palette.border_rgb.0,
+                palette.border_rgb.1,
+                palette.border_rgb.2,
+                85,
+            ),
+        ),
+        egui::StrokeKind::Inside,
+    );
+
+    let inner = rect.shrink(4.0);
+    let gap = 3.0_f32;
+    let qw = (inner.width() - gap) * 0.5;
+    let qh = (inner.height() - gap) * 0.5;
+
+    let quadrants = [
+        (
+            ScreenCorner::TopLeft,
+            "Snap to Top-Left",
+            egui::Rect::from_min_size(inner.min, egui::vec2(qw, qh)),
+        ),
+        (
+            ScreenCorner::TopRight,
+            "Snap to Top-Right",
+            egui::Rect::from_min_size(egui::pos2(inner.min.x + qw + gap, inner.min.y), egui::vec2(qw, qh)),
+        ),
+        (
+            ScreenCorner::BottomLeft,
+            "Snap to Bottom-Left",
+            egui::Rect::from_min_size(egui::pos2(inner.min.x, inner.min.y + qh + gap), egui::vec2(qw, qh)),
+        ),
+        (
+            ScreenCorner::BottomRight,
+            "Snap to Bottom-Right",
+            egui::Rect::from_min_size(
+                egui::pos2(inner.min.x + qw + gap, inner.min.y + qh + gap),
+                egui::vec2(qw, qh),
+            ),
+        ),
+    ];
+
+    let mut chosen = None;
+    for (idx, (corner, tip, qrect)) in quadrants.into_iter().enumerate() {
+        let id = ui.id().with(("corner_pick", idx));
+        let qresp = ui.interact(qrect, id, egui::Sense::click()).on_hover_text(tip);
+        let hovered = qresp.hovered();
+        if hovered {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        let (fill, stroke) = if hovered {
+            (
+                Color32::from_rgba_unmultiplied(56, 189, 248, 95),
+                Color32::from_rgb(125, 211, 252),
+            )
+        } else {
+            (
+                Color32::from_rgba_unmultiplied(148, 163, 184, 30),
+                Color32::from_rgba_unmultiplied(148, 163, 184, 65),
+            )
+        };
+        painter.rect(
+            qrect,
+            CornerRadius::same(3),
+            fill,
+            Stroke::new(0.8_f32, stroke),
+            egui::StrokeKind::Inside,
+        );
+
+        // Mini corner anchor dot inside each quadrant
+        let dot_pos = match corner {
+            ScreenCorner::TopLeft => egui::pos2(qrect.left() + 4.5, qrect.top() + 4.5),
+            ScreenCorner::TopRight => egui::pos2(qrect.right() - 4.5, qrect.top() + 4.5),
+            ScreenCorner::BottomLeft => egui::pos2(qrect.left() + 4.5, qrect.bottom() - 4.5),
+            ScreenCorner::BottomRight => egui::pos2(qrect.right() - 4.5, qrect.bottom() - 4.5),
+        };
+        painter.circle_filled(
+            dot_pos,
+            1.6,
+            if hovered {
+                Color32::WHITE
+            } else {
+                Color32::from_rgba_unmultiplied(203, 213, 225, 165)
+            },
+        );
+
+        if qresp.clicked() {
+            chosen = Some(corner);
+        }
+    }
+
+    chosen
 }

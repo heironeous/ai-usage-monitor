@@ -1,5 +1,5 @@
 use crate::poller::SharedRepaintHandle;
-use crate::tray::TrayAction;
+use crate::tray::{self, TrayAction};
 use std::io::Write;
 use std::net::{TcpListener, TcpStream};
 use std::sync::{mpsc, Arc};
@@ -8,14 +8,32 @@ use tokio::io::AsyncReadExt;
 
 const INSTANCE_ADDR: &str = "127.0.0.1:47829";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IpcCommand {
+    Show,
+    Toggle,
+    Refresh,
+}
+
+impl IpcCommand {
+    fn as_wire(self) -> &'static [u8] {
+        match self {
+            IpcCommand::Show => b"SHOW\n",
+            IpcCommand::Toggle => b"TOGGLE\n",
+            IpcCommand::Refresh => b"REFRESH\n",
+        }
+    }
+}
+
 /// Guard ensuring only one tray agent runs at a time.
-/// Launching a second instance wakes and focuses the already-running overlay instead.
+/// Launching a second instance delivers an IPC command (`SHOW`, `TOGGLE`, or `REFRESH`)
+/// to the already-running instance instead.
 pub enum InstanceLock {
     Primary(TcpListener),
     SecondaryNotified,
 }
 
-pub fn acquire_single_instance() -> InstanceLock {
+pub fn acquire_or_notify(cmd: IpcCommand) -> InstanceLock {
     match TcpListener::bind(INSTANCE_ADDR) {
         Ok(listener) => InstanceLock::Primary(listener),
         Err(_) => {
@@ -23,7 +41,7 @@ pub fn acquire_single_instance() -> InstanceLock {
                 &INSTANCE_ADDR.parse().expect("valid loopback addr"),
                 Duration::from_millis(400),
             ) {
-                let _ = stream.write_all(b"SHOW\n");
+                let _ = stream.write_all(cmd.as_wire());
                 let _ = stream.flush();
             }
             InstanceLock::SecondaryNotified
@@ -31,7 +49,7 @@ pub fn acquire_single_instance() -> InstanceLock {
     }
 }
 
-/// Async wakeup listener running on the shared single-threaded Tokio runtime (zero extra OS thread).
+/// Async wakeup & remote-control listener running on the shared single-threaded Tokio runtime.
 pub async fn run_wakeup_listener(
     std_listener: TcpListener,
     action_tx: mpsc::Sender<TrayAction>,
@@ -45,16 +63,28 @@ pub async fn run_wakeup_listener(
     };
 
     while let Ok((mut stream, _)) = listener.accept().await {
-        let mut buf = [0u8; 16];
+        let mut buf = [0u8; 24];
         if let Ok(Ok(n)) = tokio::time::timeout(
             Duration::from_millis(250),
             stream.read(&mut buf),
         )
         .await
         {
-            if buf[..n].trim_ascii().eq_ignore_ascii_case(b"SHOW") {
-                let _ = action_tx.send(TrayAction::ShowOverlay);
-                repaint.request_repaint();
+            let msg = buf[..n].trim_ascii();
+            if msg.eq_ignore_ascii_case(b"SHOW") {
+                let _ = action_tx.send(TrayAction::SetVisible(true));
+                repaint.wake_and_show_window();
+            } else if msg.eq_ignore_ascii_case(b"TOGGLE") {
+                let want_show = !repaint.is_visible();
+                let _ = action_tx.send(TrayAction::SetVisible(want_show));
+                if want_show {
+                    repaint.wake_and_show_window();
+                } else {
+                    repaint.request_repaint();
+                }
+            } else if msg.eq_ignore_ascii_case(b"REFRESH") {
+                tray::trigger_poller_refresh();
+                let _ = action_tx.send(TrayAction::ForceRefresh);
             }
         }
     }

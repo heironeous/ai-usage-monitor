@@ -1,4 +1,4 @@
-name: Build Packages
+name: Build & Release
 
 on:
   push:
@@ -11,14 +11,54 @@ on:
       - "LICENSE*"
       - ".gitignore"
 
+permissions:
+  contents: read
+
 concurrency:
-  group: build-${{ github.ref }}
-  cancel-in-progress: true
+  group: build-release-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  # Parallelize LTO & codegen across runner vCPUs for 2-3x faster CI release builds
+  CARGO_PROFILE_RELEASE_LTO: thin
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 4
 
 jobs:
+  test:
+    name: Unit Tests
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies & mold linker
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            libxdo-dev \
+            pkg-config \
+            mold
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux-test
+          cache-on-failure: true
+
+      - name: Run unit tests
+        run: cargo test --locked
+
   build-windows:
     name: Windows (.exe)
     runs-on: windows-latest
@@ -31,9 +71,9 @@ jobs:
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
-
-      - name: Run unit tests
-        run: cargo test --locked
+        with:
+          shared-key: windows-release
+          cache-on-failure: true
 
       - name: Build Windows release executable
         run: cargo build --release --locked
@@ -49,52 +89,63 @@ jobs:
         with:
           name: ai-usage-monitor-windows-x86_64
           path: dist/ai-usage-monitor-windows-x86_64.exe
+          compression-level: 1
           if-no-files-found: error
 
   build-linux:
     name: Linux (.deb & .rpm)
     runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Linux GUI and tray build dependencies
+      - name: Install Linux GUI/tray dependencies & mold linker
+        env:
+          DEBIAN_FRONTEND: noninteractive
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
             libgtk-3-dev \
             libayatana-appindicator3-dev \
             libxdo-dev \
-            pkg-config
+            pkg-config \
+            mold
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux-release
+          cache-on-failure: true
 
       - name: Install packaging tools (cargo-deb & cargo-generate-rpm)
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-deb,cargo-generate-rpm
 
-      - name: Run unit tests
-        run: cargo test --locked
-
       - name: Build Linux release binary
         run: cargo build --release --locked
 
-      - name: Build Debian package (.deb)
-        run: cargo deb --no-build --no-strip
-
-      - name: Build RPM package (.rpm)
-        run: cargo generate-rpm
+      - name: Build .deb and .rpm packages in parallel
+        run: |
+          set -euo pipefail
+          cargo deb --no-build --no-strip &
+          pid_deb=$!
+          cargo generate-rpm &
+          pid_rpm=$!
+          wait "$pid_deb"
+          wait "$pid_rpm"
 
       - name: Upload .deb package
         uses: actions/upload-artifact@v4
         with:
           name: ai-usage-monitor-linux-deb
           path: target/debian/*.deb
+          compression-level: 0
           if-no-files-found: error
 
       - name: Upload .rpm package
@@ -102,4 +153,123 @@ jobs:
         with:
           name: ai-usage-monitor-linux-rpm
           path: target/generate-rpm/*.rpm
+          compression-level: 0
           if-no-files-found: error
+
+  release:
+    name: Tag & Publish GitHub Release
+    needs: [test, build-windows, build-linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout full git history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download built packages
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Verify all release assets exist
+        run: |
+          set -euo pipefail
+          ls -la release-assets/
+          test "$(find release-assets -maxdepth 1 -name '*.exe' | wc -l)" -ge 1
+          test "$(find release-assets -maxdepth 1 -name '*.deb' | wc -l)" -ge 1
+          test "$(find release-assets -maxdepth 1 -name '*.rpm' | wc -l)" -ge 1
+
+      - name: Compute next release tag
+        id: version
+        run: |
+          set -euo pipefail
+          git fetch --tags --force
+          PREV_TAG=$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n 1 || true)
+          BASE_VER=$(awk -F'"' '/^version[[:space:]]*=/{print $2; exit}' Cargo.toml)
+
+          if [ -z "$BASE_VER" ]; then
+            echo "Failed to read package version from Cargo.toml" >&2
+            exit 1
+          fi
+
+          CANDIDATE="v${BASE_VER}"
+          if git rev-parse -q --verify "refs/tags/${CANDIDATE}" >/dev/null 2>&1; then
+            IFS='.' read -r MAJ MIN _ <<< "$BASE_VER"
+            LATEST_SERIES=$(git tag --list "v${MAJ}.${MIN}.*" --sort=-v:refname | head -n 1 || true)
+            if [ -n "$LATEST_SERIES" ]; then
+              PATCH=${LATEST_SERIES##*.}
+              if [[ "$PATCH" =~ ^[0-9]+$ ]]; then
+                NEXT_PATCH=$((PATCH + 1))
+              else
+                NEXT_PATCH=1
+              fi
+              CANDIDATE="v${MAJ}.${MIN}.${NEXT_PATCH}"
+            fi
+            while git rev-parse -q --verify "refs/tags/${CANDIDATE}" >/dev/null 2>&1; do
+              NEXT_PATCH=$(( ${CANDIDATE##*.} + 1 ))
+              CANDIDATE="v${MAJ}.${MIN}.${NEXT_PATCH}"
+            done
+          fi
+
+          echo "tag=${CANDIDATE}" >> "$GITHUB_OUTPUT"
+          echo "prev_tag=${PREV_TAG}" >> "$GITHUB_OUTPUT"
+          echo "Release tag: ${CANDIDATE} (previous: ${PREV_TAG:-none})"
+
+      - name: Generate release notes from commits
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+          PREV_TAG: ${{ steps.version.outputs.prev_tag }}
+        run: |
+          set -euo pipefail
+          if [ -n "$PREV_TAG" ]; then
+            RANGE="${PREV_TAG}..HEAD"
+          else
+            RANGE="HEAD"
+          fi
+
+          COMMITS=$(git log "$RANGE" --no-merges --format='- **%s** (`%h`) — %an%n%w(0,2,2)%b' | sed '/^[[:space:]]*$/d' || true)
+          if [ -z "$COMMITS" ]; then
+            COMMITS=$(git log "$RANGE" --format='- **%s** (`%h`) — %an' || true)
+          fi
+          if [ -z "$COMMITS" ]; then
+            COMMITS=$(git log -n 1 --format='- **%s** (`%h`) — %an')
+          fi
+
+          {
+            echo "## What's Changed"
+            echo ""
+            printf '%s\n' "$COMMITS"
+            echo ""
+            echo "## Checksums (SHA-256)"
+            echo ""
+            echo '```text'
+            (cd release-assets && sha256sum *.exe *.deb *.rpm)
+            echo '```'
+            if [ -n "$PREV_TAG" ]; then
+              echo ""
+              echo "**Full Changelog**: https://github.com/${GITHUB_REPOSITORY}/compare/${PREV_TAG}...${TAG}"
+            fi
+          } > release_notes.md
+
+          cat release_notes.md
+
+      - name: Create annotated tag and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$TAG" "${{ github.sha }}" -m "Release ${TAG}"
+          git push origin "$TAG"
+
+          gh release create "$TAG" \
+            release-assets/*.exe \
+            release-assets/*.deb \
+            release-assets/*.rpm \
+            --title "AI Usage Monitor ${TAG}" \
+            --notes-file release_notes.md

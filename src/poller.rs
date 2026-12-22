@@ -7,10 +7,11 @@ use crate::models::{
 };
 use crate::notify::{self, AlertTracker};
 use crate::providers;
-use crate::tray::{TrayAction, TrayUpdate};
+use crate::tray::{TrayAction, TrayUpdate, TrayUpdateSender};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use reqwest::Client;
 use std::net::TcpListener;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -43,14 +44,33 @@ pub enum AuthFeedback {
     Error(ProviderId, String),
 }
 
+#[cfg(target_os = "windows")]
+mod win32_wake {
+    pub const SW_SHOW: i32 = 5;
+    pub const SW_SHOWNOACTIVATE: i32 = 4;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        pub fn ShowWindow(hwnd: isize, n_cmd_show: i32) -> i32;
+        pub fn SetForegroundWindow(hwnd: isize) -> i32;
+        pub fn InvalidateRect(hwnd: isize, rect: *const core::ffi::c_void, erase: i32) -> i32;
+    }
+}
+
 pub struct SharedRepaintHandle {
     ctx: Mutex<Option<egui::Context>>,
+    visible: AtomicBool,
+    #[cfg(target_os = "windows")]
+    hwnd: AtomicIsize,
 }
 
 impl SharedRepaintHandle {
     pub fn new() -> Self {
         Self {
             ctx: Mutex::new(None),
+            visible: AtomicBool::new(true),
+            #[cfg(target_os = "windows")]
+            hwnd: AtomicIsize::new(0),
         }
     }
 
@@ -60,12 +80,65 @@ impl SharedRepaintHandle {
         }
     }
 
+    #[cfg(target_os = "windows")]
+    pub fn set_hwnd(&self, hwnd: isize) {
+        self.hwnd.store(hwnd, Ordering::Relaxed);
+    }
+
+    pub fn set_visible(&self, visible: bool) {
+        self.visible.store(visible, Ordering::Relaxed);
+    }
+
+    pub fn is_visible(&self) -> bool {
+        self.visible.load(Ordering::Relaxed)
+    }
+
     pub fn request_repaint(&self) {
         if let Ok(guard) = self.ctx.lock() {
             if let Some(ctx) = guard.as_ref() {
                 ctx.request_repaint();
             }
         }
+    }
+
+    /// Force the OS window visible & painted immediately (needed on Windows because hidden
+    /// HWNDs never receive `WM_PAINT` / `RedrawRequested` from `ctx.request_repaint()` alone).
+    pub fn wake_and_show_window(&self) {
+        #[cfg(target_os = "windows")]
+        {
+            let h = self.hwnd.load(Ordering::Relaxed);
+            if h != 0 {
+                unsafe {
+                    win32_wake::ShowWindow(h, win32_wake::SW_SHOW);
+                    win32_wake::SetForegroundWindow(h);
+                    win32_wake::InvalidateRect(h, core::ptr::null(), 0);
+                }
+            }
+        }
+        if let Ok(guard) = self.ctx.lock() {
+            if let Some(ctx) = guard.as_ref() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    /// Wake a hidden window without stealing focus so `App::update()` can process `Quit`.
+    pub fn wake_for_shutdown(&self) {
+        #[cfg(target_os = "windows")]
+        {
+            if !self.is_visible() {
+                let h = self.hwnd.load(Ordering::Relaxed);
+                if h != 0 {
+                    unsafe {
+                        win32_wake::ShowWindow(h, win32_wake::SW_SHOWNOACTIVATE);
+                        win32_wake::InvalidateRect(h, core::ptr::null(), 0);
+                    }
+                }
+            }
+        }
+        self.request_repaint();
     }
 }
 
@@ -75,7 +148,7 @@ pub fn spawn_background_runtime(
     initial_config: AppConfig,
     state: SharedDashboardState,
     repaint: Arc<SharedRepaintHandle>,
-    tray_update_tx: std::sync::mpsc::Sender<TrayUpdate>,
+    tray_update_tx: TrayUpdateSender,
     instance_listener: TcpListener,
     tray_action_tx: std::sync::mpsc::Sender<TrayAction>,
 ) -> (
@@ -112,7 +185,7 @@ pub fn spawn_background_runtime(
         }
         build_tray_update(guard, &initial_config)
     });
-    let _ = tray_update_tx.send(initial_tray);
+    tray_update_tx.send(initial_tray);
     repaint.request_repaint();
 
     let _ = std::thread::Builder::new()
@@ -161,9 +234,10 @@ pub fn spawn_background_runtime(
         loop {
             tokio::select! {
                 _ = heartbeat.tick() => {
+                    let now_wall = Utc::now();
                     // Check wall-clock elapsed time so waking from OS sleep/hibernation
                     // triggers an immediate refresh rather than waiting on a paused monotonic timer.
-                    let elapsed = Utc::now().signed_duration_since(last_poll_wall).num_seconds();
+                    let elapsed = now_wall.signed_duration_since(last_poll_wall).num_seconds();
                     if elapsed >= interval_secs as i64 {
                         run_refresh(
                             &http_client,
@@ -177,6 +251,26 @@ pub fn spawn_background_runtime(
                         )
                         .await;
                         last_poll_wall = Utc::now();
+                    } else if let Some(reset_pid) = find_just_reset_provider(&state, now_wall) {
+                        // A bucket's reset timestamp just elapsed — refresh that provider promptly
+                        // instead of sitting on "Resetting…" until the next scheduled cycle.
+                        if reset_pid != ProviderId::Claude
+                            || claude_backoff_until
+                                .map(|u| tokio::time::Instant::now() >= u)
+                                .unwrap_or(true)
+                        {
+                            run_single_refresh(
+                                &http_client,
+                                &config,
+                                reset_pid,
+                                &state,
+                                &repaint,
+                                &tray_update_tx,
+                                &mut claude_backoff_until,
+                                Some(&mut alert_tracker),
+                            )
+                            .await;
+                        }
                     }
                 }
                 maybe_cmd = cmd_rx.recv() => {
@@ -241,7 +335,7 @@ pub fn spawn_background_runtime(
                                 last_poll_wall = Utc::now();
                             } else {
                                 let snap = read_dashboard_snapshot(&state);
-                                let _ = tray_update_tx.send(build_tray_update(&snap, &config));
+                                tray_update_tx.send(build_tray_update(&snap, &config));
                             }
                             mutate_dashboard_state(&state, |guard| {
                                 guard.next_refresh_at =
@@ -446,7 +540,7 @@ async fn run_single_refresh(
     provider: ProviderId,
     state: &SharedDashboardState,
     repaint: &Arc<SharedRepaintHandle>,
-    tray_update_tx: &std::sync::mpsc::Sender<TrayUpdate>,
+    tray_update_tx: &TrayUpdateSender,
     claude_backoff_until: &mut Option<tokio::time::Instant>,
     alert_tracker: Option<&mut AlertTracker>,
 ) {
@@ -482,7 +576,7 @@ async fn run_single_refresh(
         }
     }
     persist_in_background(snap, hist_dirty);
-    let _ = tray_update_tx.send(tray_update);
+    tray_update_tx.send(tray_update);
     repaint.request_repaint();
 }
 
@@ -491,7 +585,7 @@ async fn run_refresh(
     config: &AppConfig,
     state: &SharedDashboardState,
     repaint: &Arc<SharedRepaintHandle>,
-    tray_update_tx: &std::sync::mpsc::Sender<TrayUpdate>,
+    tray_update_tx: &TrayUpdateSender,
     claude_backoff_until: &mut Option<tokio::time::Instant>,
     alert_tracker: &mut AlertTracker,
     force: bool,
@@ -550,8 +644,33 @@ async fn run_refresh(
     }
     persist_in_background(snap, hist_dirty);
 
-    let _ = tray_update_tx.send(tray_update);
+    tray_update_tx.send(tray_update);
     repaint.request_repaint();
+}
+
+/// Detect if any connected provider has an active bucket whose reset timestamp just passed
+/// (by >= 3 seconds) since its last refresh, so we can immediately refresh it to 100%.
+fn find_just_reset_provider(state: &SharedDashboardState, now: DateTime<Utc>) -> Option<ProviderId> {
+    let snap = read_dashboard_snapshot(state);
+    for p in &snap.providers {
+        if !matches!(p.status, ProviderStatus::Connected) {
+            continue;
+        }
+        let Some(last_upd) = p.last_updated else {
+            continue;
+        };
+        for b in &p.buckets {
+            if b.window_inactive {
+                continue;
+            }
+            if let Some(reset_at) = b.resets_at {
+                if now.signed_duration_since(reset_at).num_seconds() >= 3 && last_upd < reset_at {
+                    return Some(p.provider);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Offload JSON serialization & disk writes onto a blocking task with zero deep-cloning of state.
@@ -587,16 +706,14 @@ fn apply_provider_update(
 fn build_tray_update(state: &DashboardState, config: &AppConfig) -> TrayUpdate {
     let now = Utc::now();
     let threshold = config.low_quota_threshold_percent as f64;
-    let mut lines = vec!["AI Usage Monitor".to_string()];
+    // Keep tooltip concise (<= 124 chars) so Windows' 128-char NOTIFYICONDATAW limit never clips it.
+    let mut lines = Vec::with_capacity(4);
+    lines.push("AI Usage Monitor".to_string());
     let mut levels = [None; 3];
     let mut low_alert = false;
 
     for p in &state.providers {
-        let slot = match p.provider {
-            ProviderId::Antigravity => 0,
-            ProviderId::Claude => 1,
-            ProviderId::ChatGpt => 2,
-        };
+        let slot = p.provider.index();
         if matches!(p.status, ProviderStatus::Disabled) {
             continue;
         }
@@ -614,11 +731,16 @@ fn build_tray_update(state: &DashboardState, config: &AppConfig) -> TrayUpdate {
                 .iter()
                 .take(2)
                 .map(|b| {
-                    let cd = b.countdown_text(now);
-                    format!("{} {:.0}% ({})", b.window.short_label(), b.remaining_percent, cd)
+                    let cd = b.countdown_stack(now);
+                    format!(
+                        "{} {:.0}% ({})",
+                        b.window.short_label(),
+                        b.remaining_percent,
+                        cd.as_str()
+                    )
                 })
                 .collect();
-            format!("{}: {}", p.provider.short_label(), bucket_parts.join(" · "))
+            format!("{}: {}", p.provider.short_label(), bucket_parts.join(", "))
         } else {
             match &p.status {
                 ProviderStatus::AuthRequired(_) => format!("{}: Sign in", p.provider.short_label()),
@@ -629,8 +751,13 @@ fn build_tray_update(state: &DashboardState, config: &AppConfig) -> TrayUpdate {
         lines.push(summary);
     }
 
+    let mut tooltip = lines.join("\n");
+    if tooltip.chars().count() > 124 {
+        tooltip = tooltip.chars().take(123).collect::<String>() + "…";
+    }
+
     TrayUpdate {
-        tooltip: lines.join("\n"),
+        tooltip,
         levels,
         low_alert,
     }

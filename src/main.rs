@@ -12,10 +12,10 @@ mod providers;
 mod tray;
 mod ui;
 
-use crate::instance::InstanceLock;
+use crate::instance::{InstanceLock, IpcCommand};
 use crate::models::{mutate_dashboard_state, new_shared_dashboard_state, ProviderId};
 use crate::poller::SharedRepaintHandle;
-use crate::tray::TrayUpdate;
+use crate::tray::TrayCheckState;
 use crate::ui::UsageMonitorApp;
 use chrono::{Duration as ChronoDuration, Utc};
 use egui::{ViewportBuilder, WindowLevel};
@@ -25,6 +25,8 @@ use std::sync::{mpsc, Arc};
 struct CliArgs {
     demo: bool,
     compact: bool,
+    toggle: bool,
+    refresh: bool,
     screenshot: Option<PathBuf>,
 }
 
@@ -33,12 +35,16 @@ fn parse_cli_args() -> CliArgs {
     let mut out = CliArgs {
         demo: false,
         compact: false,
+        toggle: false,
+        refresh: false,
         screenshot: None,
     };
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--demo" => out.demo = true,
             "--compact" => out.compact = true,
+            "--toggle" => out.toggle = true,
+            "--refresh" => out.refresh = true,
             "--screenshot" => {
                 if let Some(p) = args.next() {
                     out.screenshot = Some(PathBuf::from(p));
@@ -62,13 +68,21 @@ fn main() -> eframe::Result<()> {
     let is_preview = cli.demo || cli.screenshot.is_some();
 
     // Prevent duplicate tray agents in normal mode; preview/screenshot runs stay isolated.
+    let ipc_cmd = if cli.toggle {
+        IpcCommand::Toggle
+    } else if cli.refresh {
+        IpcCommand::Refresh
+    } else {
+        IpcCommand::Show
+    };
+
     let instance_listener = if is_preview {
         None
     } else {
-        match instance::acquire_single_instance() {
+        match instance::acquire_or_notify(ipc_cmd) {
             InstanceLock::Primary(listener) => Some(listener),
             InstanceLock::SecondaryNotified => {
-                tracing::info!("AI Usage Monitor is already running — focused existing instance");
+                tracing::info!("Forwarded {ipc_cmd:?} to running AI Usage Monitor instance");
                 return Ok(());
             }
         }
@@ -78,8 +92,8 @@ fn main() -> eframe::Result<()> {
         let mut c = config::AppConfig::default();
         c.demo_mode = true;
         c.overlay_opacity = 0.92;
-        c.window_size = [380.0, 900.0];
-        c.compact_size = [312.0, 344.0];
+        c.window_size = [380.0, 808.0];
+        c.compact_size = [312.0, 330.0];
         c
     } else {
         config::load_config()
@@ -92,11 +106,16 @@ fn main() -> eframe::Result<()> {
     let shared_state = new_shared_dashboard_state();
     let repaint_handle = Arc::new(SharedRepaintHandle::new());
 
-    // Channel from background poller -> dynamic system tray icon & tooltip updates
-    let (tray_update_tx, tray_update_rx) = mpsc::channel::<TrayUpdate>();
-
-    // Build cross-platform system tray before starting the GUI event loop
-    let tray_controller = tray::init_tray(repaint_handle.clone(), tray_update_rx);
+    // Build cross-platform system tray on its own message thread so icon, tooltip, checkmarks,
+    // and global hotkey stay live even while the overlay window is hidden.
+    let initial_checks = TrayCheckState {
+        visible: true,
+        compact: cfg.compact_mode,
+        always_on_top: cfg.always_on_top,
+        click_through: cfg.click_through,
+        global_hotkey_enabled: cfg.global_hotkey_enabled,
+    };
+    let tray_controller = tray::init_tray(repaint_handle.clone(), initial_checks);
 
     let (poller_tx, feedback_rx) = if is_preview {
         // Hydrate purely in-memory realistic demo data without touching disk or real accounts.
@@ -114,14 +133,16 @@ fn main() -> eframe::Result<()> {
         let (_fb_tx, fb_rx) = mpsc::channel();
         (tx, fb_rx)
     } else {
-        poller::spawn_background_runtime(
+        let (tx, fb_rx) = poller::spawn_background_runtime(
             cfg.clone(),
             shared_state.clone(),
             repaint_handle.clone(),
-            tray_update_tx,
+            tray_controller.update_sender.clone(),
             instance_listener.expect("primary lock present"),
             tray_controller.action_tx.clone(),
-        )
+        );
+        tray::attach_poller_sender(tx.clone());
+        (tx, fb_rx)
     };
 
     let initial_size = if cfg.compact_mode {

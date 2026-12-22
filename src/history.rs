@@ -45,6 +45,17 @@ impl BurnForecast {
         }
     }
 
+    pub fn compact_badge_text(&self) -> String {
+        match self {
+            BurnForecast::DepletesBeforeReset { eta_secs, .. } => {
+                format!("Empty ~{}", format_duration_short(*eta_secs))
+            }
+            BurnForecast::SafeUntilReset { rate_per_hour, .. } => {
+                format!("~{:.0}%/h", rate_per_hour)
+            }
+        }
+    }
+
     pub fn is_warning(&self) -> bool {
         matches!(self, BurnForecast::DepletesBeforeReset { .. })
     }
