@@ -110,9 +110,14 @@ pub struct UsageMonitorApp {
     config_dirty_since: Option<Instant>,
     initialized_viewport: bool,
     last_auto_fit_height: f32,
+    screenshot_path: Option<std::path::PathBuf>,
+    screenshot_frames: u8,
+    screenshot_requested: bool,
+    read_only_config: bool,
 }
 
 impl UsageMonitorApp {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         config: AppConfig,
@@ -121,6 +126,8 @@ impl UsageMonitorApp {
         feedback_rx: std::sync::mpsc::Receiver<AuthFeedback>,
         tray: TrayController,
         repaint_handle: Arc<SharedRepaintHandle>,
+        screenshot_path: Option<std::path::PathBuf>,
+        read_only_config: bool,
     ) -> Self {
         repaint_handle.set_context(cc.egui_ctx.clone());
         apply_dark_theme(&cc.egui_ctx);
@@ -148,14 +155,24 @@ impl UsageMonitorApp {
             config_dirty_since: None,
             initialized_viewport: false,
             last_auto_fit_height: 0.0,
+            screenshot_path,
+            screenshot_frames: 0,
+            screenshot_requested: false,
+            read_only_config,
         }
     }
 
     pub fn mark_config_dirty(&mut self) {
-        self.config_dirty_since = Some(Instant::now());
+        if !self.read_only_config {
+            self.config_dirty_since = Some(Instant::now());
+        }
     }
 
     fn flush_debounced_config(&mut self, force: bool) {
+        if self.read_only_config {
+            self.config_dirty_since = None;
+            return;
+        }
         let should_flush = match self.config_dirty_since {
             Some(since) => force || since.elapsed() >= Duration::from_millis(600),
             None => false,
@@ -196,7 +213,7 @@ impl UsageMonitorApp {
 
     pub fn required_compact_height(&self) -> f32 {
         let state = read_dashboard_snapshot(&self.state);
-        let mut h = 20.0 /* outer margin */ + 32.0 /* title bar + hairline */ + 28.0 /* footer + progress hairline */ + 10.0;
+        let mut h = 28.0 /* outer margin + 3px shell inset */ + 34.0 /* title bar + hairline */ + 30.0 /* footer + progress hairline */ + 12.0;
         let mut count = 0usize;
         for p in &state.providers {
             if matches!(p.status, crate::models::ProviderStatus::Disabled) {
@@ -206,16 +223,16 @@ impl UsageMonitorApp {
             let rows = p.buckets.len().min(2);
             // Card padding + header row (with emblem) + bucket rows + spacing
             let card_h = if rows == 0 {
-                36.0
+                38.0
             } else {
-                32.0 + (rows as f32) * 20.5
+                34.0 + (rows as f32) * 21.5
             };
-            h += card_h + 5.0;
+            h += card_h + 6.0;
         }
         if count == 0 {
             h += 60.0;
         }
-        h.clamp(170.0, 580.0)
+        h.clamp(180.0, 580.0)
     }
 
     pub fn apply_window_size_for_mode(&mut self, ctx: &egui::Context) {
@@ -577,6 +594,35 @@ impl eframe::App for UsageMonitorApp {
 
         self.handle_window_resize(ctx);
         self.track_window_geometry(ctx);
+
+        // Optional automated framebuffer capture (`--screenshot <raw_rgba_path>`)
+        if let Some(target_path) = self.screenshot_path.clone() {
+            let captured = ctx.input(|i| {
+                i.events.iter().find_map(|ev| match ev {
+                    egui::Event::Screenshot { image, .. } => Some(Arc::clone(image)),
+                    _ => None,
+                })
+            });
+            if let Some(img) = captured {
+                let mut bytes = Vec::with_capacity(8 + img.pixels.len() * 4);
+                bytes.extend_from_slice(&(img.size[0] as u32).to_le_bytes());
+                bytes.extend_from_slice(&(img.size[1] as u32).to_le_bytes());
+                for px in &img.pixels {
+                    bytes.extend_from_slice(&px.to_array());
+                }
+                let _ = std::fs::write(&target_path, bytes);
+                self.allow_exit = true;
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                return;
+            }
+            self.screenshot_frames = self.screenshot_frames.saturating_add(1);
+            if self.screenshot_frames >= 8 && !self.screenshot_requested {
+                self.screenshot_requested = true;
+                ctx.send_viewport_cmd(ViewportCommand::Screenshot(Default::default()));
+            }
+            ctx.request_repaint();
+            return;
+        }
 
         // Adaptive repaint cadence when visible:
         // - 1s while toast/refresh/pending config save or sub-minute timers are active

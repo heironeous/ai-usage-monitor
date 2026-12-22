@@ -3,6 +3,7 @@ pub mod chatgpt;
 pub mod claude;
 
 use crate::config::AppConfig;
+use crate::history::{UsageHistory, UsageSample};
 use crate::models::{
     AuthSource, CreditsInfo, ProviderId, ProviderSnapshot, ProviderStatus, UsageBucket, WindowKind,
 };
@@ -150,4 +151,65 @@ pub fn demo_snapshot(provider: ProviderId) -> ProviderSnapshot {
             last_error: None,
         },
     }
+}
+
+/// Realistic sample history curves for `--demo` mode so sparklines and ETA forecasts render nicely.
+pub fn demo_history() -> UsageHistory {
+    let now = Utc::now().timestamp();
+    let mut hist = UsageHistory::default();
+
+    let push_curve = |hist: &mut UsageHistory, provider: ProviderId, label: &str, vals: &[f32]| {
+        let mut samples = Vec::with_capacity(vals.len());
+        let step = 300; // 5-min steps
+        let n = vals.len();
+        for (i, &v) in vals.iter().enumerate() {
+            samples.push(UsageSample {
+                timestamp: now - ((n - 1 - i) as i64) * step,
+                remaining_percent: v,
+            });
+        }
+        hist.by_provider
+            .entry(provider)
+            .or_default()
+            .insert(label.to_string(), samples);
+    };
+
+    push_curve(
+        &mut hist,
+        ProviderId::Antigravity,
+        "Gemini · 5-Hour",
+        &[96.0, 94.0, 91.0, 90.0, 86.0, 84.0, 82.0, 80.0, 79.0, 78.0],
+    );
+    push_curve(
+        &mut hist,
+        ProviderId::Antigravity,
+        "Gemini · Weekly",
+        &[72.0, 71.0, 70.0, 69.0, 68.0, 67.0, 66.0, 65.0, 65.0, 64.0],
+    );
+    push_curve(
+        &mut hist,
+        ProviderId::Claude,
+        "5-Hour Session",
+        &[82.0, 78.0, 75.0, 72.0, 69.0, 66.0, 64.0, 62.0, 60.0, 59.0],
+    );
+    push_curve(
+        &mut hist,
+        ProviderId::Claude,
+        "Weekly All Models",
+        &[79.0, 78.0, 77.0, 76.0, 75.0, 74.0, 73.0, 72.0, 72.0, 71.0],
+    );
+    push_curve(
+        &mut hist,
+        ProviderId::ChatGpt,
+        "5-Hour Window",
+        &[74.0, 70.0, 65.0, 60.0, 56.0, 52.0, 48.0, 44.0, 41.0, 38.0],
+    );
+    push_curve(
+        &mut hist,
+        ProviderId::ChatGpt,
+        "Weekly Limit",
+        &[70.0, 69.0, 68.0, 67.0, 66.0, 65.0, 64.0, 63.0, 63.0, 62.0],
+    );
+
+    hist
 }

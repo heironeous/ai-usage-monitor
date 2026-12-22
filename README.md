@@ -2,9 +2,15 @@
 
 A lightweight, pure-Rust cross-platform (Windows & Linux) system tray agent and transparent always-on-top HUD overlay for monitoring your subscription usage limits across:
 
-- **Google Antigravity** (5-hour & weekly pools across Gemini and 3rd-party partner models)
+- **Google Antigravity** (5-hour & weekly Gemini quota pools)
 - **Anthropic Claude** (hourly, 5-hour session, weekly all-models, weekly Sonnet/Opus, and extra usage)
 - **OpenAI ChatGPT / Codex** (hourly, 5-hour, weekly limits, additional model limits, code review, and credits)
+
+## Screenshots
+
+| Expanded Dashboard | Compact HUD Overlay |
+| :---: | :---: |
+| ![Expanded Dashboard](docs/screenshot-expanded.png) | ![Compact HUD Overlay](docs/screenshot-compact.png) |
 
 ## Features
 

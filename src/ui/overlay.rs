@@ -181,6 +181,7 @@ pub fn render(app: &mut UsageMonitorApp, _ctx: &egui::Context, ui: &mut egui::Ui
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if !app.config.compact_mode {
+                    ui.add_space(4.0);
                     let refresh_btn = egui::Button::new(
                         egui::RichText::new(if snapshot_state.is_refreshing {
                             "Refreshing…"

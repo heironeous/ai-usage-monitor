@@ -2,6 +2,8 @@
 name = "ai-usage-monitor"
 version = "0.1.0"
 edition = "2024"
+authors = ["AI Usage Monitor Contributors"]
+license = "MIT"
 description = "Cross-platform transparent overlay and system tray dashboard for Antigravity, Claude, and ChatGPT subscription usage limits"
 
 [dependencies]
@@ -46,3 +48,22 @@ lto = true
 strip = true
 codegen-units = 1
 panic = "abort"
+
+[package.metadata.deb]
+maintainer = "AI Usage Monitor Maintainers"
+section = "utils"
+priority = "optional"
+depends = "$auto, libgtk-3-0, libayatana-appindicator3-1 | libappindicator3-1"
+assets = [
+    ["target/release/ai-usage-monitor", "usr/bin/", "755"],
+    ["packaging/ai-usage-monitor.desktop", "usr/share/applications/", "644"],
+]
+
+[package.metadata.generate-rpm]
+assets = [
+    { source = "target/release/ai-usage-monitor", dest = "/usr/bin/ai-usage-monitor", mode = "755" },
+    { source = "packaging/ai-usage-monitor.desktop", dest = "/usr/share/applications/ai-usage-monitor.desktop", mode = "644" },
+]
+
+[package.metadata.generate-rpm.requires]
+gtk3 = "*"

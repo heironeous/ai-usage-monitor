@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=AI Usage Monitor
+Comment=Transparent HUD overlay and system tray dashboard for Antigravity, Claude, and ChatGPT subscription limits
+Exec=/usr/bin/ai-usage-monitor
+Terminal=false
+Categories=Utility;Development;Monitor;
+StartupNotify=false

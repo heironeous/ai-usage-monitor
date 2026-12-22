@@ -13,12 +13,42 @@ mod tray;
 mod ui;
 
 use crate::instance::InstanceLock;
-use crate::models::new_shared_dashboard_state;
+use crate::models::{mutate_dashboard_state, new_shared_dashboard_state, ProviderId};
 use crate::poller::SharedRepaintHandle;
 use crate::tray::TrayUpdate;
 use crate::ui::UsageMonitorApp;
+use chrono::{Duration as ChronoDuration, Utc};
 use egui::{ViewportBuilder, WindowLevel};
+use std::path::PathBuf;
 use std::sync::{mpsc, Arc};
+
+struct CliArgs {
+    demo: bool,
+    compact: bool,
+    screenshot: Option<PathBuf>,
+}
+
+fn parse_cli_args() -> CliArgs {
+    let mut args = std::env::args().skip(1);
+    let mut out = CliArgs {
+        demo: false,
+        compact: false,
+        screenshot: None,
+    };
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--demo" => out.demo = true,
+            "--compact" => out.compact = true,
+            "--screenshot" => {
+                if let Some(p) = args.next() {
+                    out.screenshot = Some(PathBuf::from(p));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
 
 fn main() -> eframe::Result<()> {
     tracing_subscriber::fmt()
@@ -28,16 +58,37 @@ fn main() -> eframe::Result<()> {
         )
         .init();
 
-    // Prevent duplicate tray agents; if already running, wake & focus the existing overlay.
-    let instance_listener = match instance::acquire_single_instance() {
-        InstanceLock::Primary(listener) => listener,
-        InstanceLock::SecondaryNotified => {
-            tracing::info!("AI Usage Monitor is already running — focused existing instance");
-            return Ok(());
+    let cli = parse_cli_args();
+    let is_preview = cli.demo || cli.screenshot.is_some();
+
+    // Prevent duplicate tray agents in normal mode; preview/screenshot runs stay isolated.
+    let instance_listener = if is_preview {
+        None
+    } else {
+        match instance::acquire_single_instance() {
+            InstanceLock::Primary(listener) => Some(listener),
+            InstanceLock::SecondaryNotified => {
+                tracing::info!("AI Usage Monitor is already running — focused existing instance");
+                return Ok(());
+            }
         }
     };
 
-    let cfg = config::load_config();
+    let mut cfg = if is_preview {
+        let mut c = config::AppConfig::default();
+        c.demo_mode = true;
+        c.overlay_opacity = 0.92;
+        c.window_size = [380.0, 900.0];
+        c.compact_size = [312.0, 344.0];
+        c
+    } else {
+        config::load_config()
+    };
+
+    if cli.compact {
+        cfg.compact_mode = true;
+    }
+
     let shared_state = new_shared_dashboard_state();
     let repaint_handle = Arc::new(SharedRepaintHandle::new());
 
@@ -47,16 +98,31 @@ fn main() -> eframe::Result<()> {
     // Build cross-platform system tray before starting the GUI event loop
     let tray_controller = tray::init_tray(repaint_handle.clone(), tray_update_rx);
 
-    // Run a single lightweight current-thread Tokio runtime (512 KB stack) driving both
-    // the background poller and the single-instance wakeup listener concurrently.
-    let (poller_tx, feedback_rx) = poller::spawn_background_runtime(
-        cfg.clone(),
-        shared_state.clone(),
-        repaint_handle.clone(),
-        tray_update_tx,
-        instance_listener,
-        tray_controller.action_tx.clone(),
-    );
+    let (poller_tx, feedback_rx) = if is_preview {
+        // Hydrate purely in-memory realistic demo data without touching disk or real accounts.
+        let now = Utc::now();
+        mutate_dashboard_state(&shared_state, |guard| {
+            for pid in ProviderId::ALL {
+                *guard.get_mut(pid) = providers::demo_snapshot(pid);
+            }
+            guard.history = providers::demo_history();
+            guard.is_refreshing = false;
+            guard.last_refresh = Some(now - ChronoDuration::seconds(14));
+            guard.next_refresh_at = Some(now + ChronoDuration::seconds(46));
+        });
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_fb_tx, fb_rx) = mpsc::channel();
+        (tx, fb_rx)
+    } else {
+        poller::spawn_background_runtime(
+            cfg.clone(),
+            shared_state.clone(),
+            repaint_handle.clone(),
+            tray_update_tx,
+            instance_listener.expect("primary lock present"),
+            tray_controller.action_tx.clone(),
+        )
+    };
 
     let initial_size = if cfg.compact_mode {
         [
@@ -84,8 +150,10 @@ fn main() -> eframe::Result<()> {
             WindowLevel::Normal
         });
 
-    if let Some([x, y]) = cfg.window_pos {
-        viewport = viewport.with_position([x, y]);
+    if !is_preview {
+        if let Some([x, y]) = cfg.window_pos {
+            viewport = viewport.with_position([x, y]);
+        }
     }
 
     let native_options = eframe::NativeOptions {
@@ -93,6 +161,7 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
 
+    let screenshot_path = cli.screenshot;
     eframe::run_native(
         "AI Usage Monitor",
         native_options,
@@ -105,6 +174,8 @@ fn main() -> eframe::Result<()> {
                 feedback_rx,
                 tray_controller,
                 repaint_handle,
+                screenshot_path,
+                is_preview,
             )))
         }),
     )
