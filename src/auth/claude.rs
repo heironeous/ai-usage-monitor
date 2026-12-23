@@ -197,6 +197,11 @@ pub async fn complete_browser_oauth(
         Some((c, s)) => (c.trim(), s.trim()),
         None => (trimmed, pending.pkce.state.as_str()),
     };
+    if state != pending.pkce.state {
+        return Err(anyhow!(
+            "That code belongs to a different sign-in attempt. Please start sign-in again."
+        ));
+    }
 
     let body = serde_json::json!({
         "grant_type": "authorization_code",

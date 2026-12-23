@@ -116,6 +116,9 @@ pub struct UsageMonitorApp {
     screenshot_frames: u8,
     screenshot_requested: bool,
     read_only_config: bool,
+    /// Compact mode was suspended to show Settings/Sign-in; restore it on return.
+    restore_compact: bool,
+    pending_mode_resize: bool,
 }
 
 impl UsageMonitorApp {
@@ -172,6 +175,21 @@ impl UsageMonitorApp {
             screenshot_frames: 0,
             screenshot_requested: false,
             read_only_config,
+            restore_compact: false,
+            pending_mode_resize: false,
+        }
+    }
+
+    /// Save settings now, except in `--demo` / `--screenshot` runs, whose preview defaults
+    /// must not overwrite the user's real config.
+    pub fn persist_config(&self) {
+        if self.read_only_config {
+            return;
+        }
+        let mut cfg = self.config.clone();
+        cfg.compact_mode |= self.restore_compact;
+        if let Err(err) = config::save_config(&cfg) {
+            tracing::warn!("Could not save settings: {err:#}");
         }
     }
 
@@ -191,7 +209,7 @@ impl UsageMonitorApp {
             None => false,
         };
         if should_flush {
-            let _ = config::save_config(&self.config);
+            self.persist_config();
             self.config_dirty_since = None;
         }
     }
@@ -207,7 +225,7 @@ impl UsageMonitorApp {
     }
 
     pub fn save_and_broadcast_config(&mut self, ctx: &egui::Context) {
-        let _ = config::save_config(&self.config);
+        self.persist_config();
         let _ = self
             .poller_tx
             .send(PollerCommand::UpdateConfig(self.config.clone()));
@@ -226,7 +244,7 @@ impl UsageMonitorApp {
 
     pub fn required_compact_height(&self) -> f32 {
         let state = read_dashboard_snapshot(&self.state);
-        let mut h = 24.0 /* outer margin + 3px shell inset */ + 33.0 /* title bar + hairline */ + 28.0 /* footer + progress hairline */ + 6.0;
+        let mut h = 24.0 /* outer margin + 3px shell inset */ + 33.0 /* title bar + hairline */ + 28.0 /* footer + progress hairline */ + 16.0;
         let mut count = 0usize;
         for p in &state.providers {
             if matches!(p.status, crate::models::ProviderStatus::Disabled) {
@@ -265,6 +283,21 @@ impl UsageMonitorApp {
             )
         };
         ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
+        // Let the resize land before tracking geometry, or the old mode's size is saved for this one.
+        self.last_saved_window = Instant::now();
+    }
+
+    /// Re-enter compact mode once the user leaves Settings/Sign-in, by whichever route.
+    fn sync_mode_after_navigation(&mut self, ctx: &egui::Context) {
+        if self.restore_compact && self.active_view == ActiveView::Overlay {
+            self.restore_compact = false;
+            self.config.compact_mode = true;
+            self.pending_mode_resize = true;
+        }
+        if std::mem::take(&mut self.pending_mode_resize) {
+            self.apply_window_size_for_mode(ctx);
+            ctx.request_repaint();
+        }
     }
 
     pub fn snap_to_corner(&mut self, ctx: &egui::Context, corner: ScreenCorner) {
@@ -295,13 +328,15 @@ impl UsageMonitorApp {
         };
 
         self.config.window_pos = Some(pos);
-        let _ = config::save_config(&self.config);
+        self.persist_config();
         ctx.send_viewport_cmd(ViewportCommand::OuterPosition(egui::pos2(pos[0], pos[1])));
     }
 
     fn ensure_non_compact_size(&mut self) {
         if self.config.compact_mode {
             self.config.compact_mode = false;
+            self.restore_compact = true;
+            self.pending_mode_resize = true;
         }
     }
 
@@ -399,7 +434,7 @@ impl UsageMonitorApp {
                     ctx.send_viewport_cmd(ViewportCommand::Focus);
                 }
                 TrayAction::Quit => {
-                    let _ = config::save_config(&self.config);
+                    self.persist_config();
                     self.allow_exit = true;
                     ctx.send_viewport_cmd(ViewportCommand::Close);
                 }
@@ -477,6 +512,10 @@ impl eframe::App for UsageMonitorApp {
             self.initialized_viewport = true;
             self.sync_viewport_flags(ctx);
             self.apply_window_size_for_mode(ctx);
+            #[cfg(target_os = "windows")]
+            if self.repaint_handle.is_off_screen() {
+                ctx.send_viewport_cmd(ViewportCommand::OuterPosition(egui::pos2(40.0, 40.0)));
+            }
         }
 
         // Intercept OS close button so the app hides to the system tray instead of exiting.
@@ -674,6 +713,7 @@ impl eframe::App for UsageMonitorApp {
             }
         }
 
+        self.sync_mode_after_navigation(ctx);
         self.handle_window_resize(ctx);
         self.track_window_geometry(ctx);
         self.repaint_handle.set_visible(self.is_visible);

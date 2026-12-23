@@ -2,6 +2,7 @@ use crate::auth::claude as claude_auth;
 use crate::models::{
     AuthSource, CreditsInfo, ProviderId, ProviderSnapshot, ProviderStatus, UsageBucket, WindowKind,
 };
+use crate::providers::truncate;
 use chrono::{DateTime, Utc};
 use reqwest::{Client, StatusCode};
 use serde::Deserialize;
@@ -316,14 +317,6 @@ fn error_snapshot(source: AuthSource, msg: String) -> ProviderSnapshot {
         credits: None,
         last_updated: None,
         last_error: Some(msg),
-    }
-}
-
-fn truncate(s: &str, max: usize) -> &str {
-    if s.len() <= max {
-        s
-    } else {
-        &s[..max]
     }
 }
 

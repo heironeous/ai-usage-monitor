@@ -380,6 +380,11 @@ impl ProviderSnapshot {
         }
     }
 
+    /// Sample data from Demo Mode, which must never reach history, cache, or alerts.
+    pub fn is_demo(&self) -> bool {
+        self.auth_source == Some(AuthSource::Demo)
+    }
+
     /// Lowest remaining percentage across all active buckets (for health indicator & tray summary).
     pub fn min_remaining_percent(&self) -> Option<f64> {
         self.buckets

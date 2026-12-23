@@ -2,6 +2,7 @@ use crate::auth::chatgpt as chatgpt_auth;
 use crate::models::{
     AuthSource, CreditsInfo, ProviderId, ProviderSnapshot, ProviderStatus, UsageBucket, WindowKind,
 };
+use crate::providers::truncate;
 use chrono::{DateTime, Duration, Utc};
 use reqwest::{Client, StatusCode};
 use serde::Deserialize;
@@ -27,8 +28,12 @@ struct RateLimitObject {
 
 #[derive(Debug, Deserialize)]
 struct AdditionalRateLimit {
-    title: Option<String>,
-    id: Option<String>,
+    #[serde(alias = "title")]
+    limit_name: Option<String>,
+    #[serde(alias = "id")]
+    metered_feature: Option<String>,
+    /// Current API nests the windows here; the flat fields below are the older shape.
+    rate_limit: Option<RateLimitObject>,
     primary_window: Option<WindowObject>,
     secondary_window: Option<WindowObject>,
 }
@@ -240,10 +245,14 @@ pub fn parse_chatgpt_usage_json(
     if let Some(extras) = data.additional_rate_limits {
         for extra in extras {
             let title = extra
-                .title
-                .or(extra.id)
+                .limit_name
+                .or(extra.metered_feature)
                 .unwrap_or_else(|| "Additional".to_string());
-            if let Some(primary) = extra.primary_window {
+            let (primary_window, secondary_window) = match extra.rate_limit {
+                Some(rl) => (rl.primary_window, rl.secondary_window),
+                None => (extra.primary_window, extra.secondary_window),
+            };
+            if let Some(primary) = primary_window {
                 let kind = primary
                     .limit_window_seconds
                     .map(WindowKind::from_seconds)
@@ -256,7 +265,7 @@ pub fn parse_chatgpt_usage_json(
                     now,
                 ));
             }
-            if let Some(secondary) = extra.secondary_window {
+            if let Some(secondary) = secondary_window {
                 let kind = secondary
                     .limit_window_seconds
                     .map(WindowKind::from_seconds)
@@ -335,7 +344,11 @@ fn window_to_bucket(
     let resets_at = w
         .reset_at
         .and_then(|ts| DateTime::from_timestamp(ts, 0))
-        .or_else(|| w.reset_after_seconds.map(|s| now + Duration::seconds(s)));
+        .or_else(|| {
+            w.reset_after_seconds
+                .and_then(Duration::try_seconds)
+                .and_then(|d| now.checked_add_signed(d))
+        });
     UsageBucket::from_used_percent(label, group, kind, w.used_percent, resets_at)
 }
 
@@ -358,14 +371,6 @@ fn error_snapshot(source: AuthSource, msg: String) -> ProviderSnapshot {
         credits: None,
         last_updated: None,
         last_error: Some(msg),
-    }
-}
-
-fn truncate(s: &str, max: usize) -> &str {
-    if s.len() <= max {
-        s
-    } else {
-        &s[..max]
     }
 }
 
@@ -410,5 +415,29 @@ mod tests {
         assert_eq!(snap.buckets[1].window, WindowKind::Weekly);
         assert!((snap.buckets[1].remaining_percent - 78.0).abs() < 0.01);
         assert!(snap.credits.is_some());
+    }
+
+    #[test]
+    fn parses_nested_and_flat_additional_rate_limits() {
+        let sample = r#"{
+          "additional_rate_limits": [
+            {"limit_name": "Model X", "metered_feature": "model_x", "rate_limit": {
+              "primary_window": {"used_percent": 10, "limit_window_seconds": 18000},
+              "secondary_window": {"used_percent": 30, "limit_window_seconds": 604800}
+            }},
+            {"title": "Old", "primary_window": {"used_percent": 50, "limit_window_seconds": 18000}}
+          ]
+        }"#;
+        let snap = parse_chatgpt_usage_json(sample, AuthSource::BrowserOAuth, None).unwrap();
+        let labels: Vec<_> = snap.buckets.iter().map(|b| b.label.as_str()).collect();
+        assert_eq!(labels, ["Model X · 5h", "Model X · 7d", "Old · 5h"]);
+    }
+
+    #[test]
+    fn absurd_reset_offset_does_not_panic() {
+        let sample = r#"{"rate_limit": {"primary_window":
+            {"used_percent": 1, "reset_after_seconds": 9223372036854775807}}}"#;
+        let snap = parse_chatgpt_usage_json(sample, AuthSource::BrowserOAuth, None).unwrap();
+        assert!(snap.buckets[0].resets_at.is_none());
     }
 }

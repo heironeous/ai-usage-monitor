@@ -81,6 +81,7 @@ fn main() -> eframe::Result<()> {
     } else {
         match instance::acquire_or_notify(ipc_cmd) {
             InstanceLock::Primary(listener) => Some(listener),
+            InstanceLock::Unavailable => None,
             InstanceLock::SecondaryNotified => {
                 tracing::info!("Forwarded {ipc_cmd:?} to running AI Usage Monitor instance");
                 return Ok(());
@@ -138,7 +139,7 @@ fn main() -> eframe::Result<()> {
             shared_state.clone(),
             repaint_handle.clone(),
             tray_controller.update_sender.clone(),
-            instance_listener.expect("primary lock present"),
+            instance_listener,
             tray_controller.action_tx.clone(),
         );
         tray::attach_poller_sender(tx.clone());

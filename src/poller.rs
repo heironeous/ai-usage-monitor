@@ -11,7 +11,9 @@ use crate::tray::{TrayAction, TrayUpdate, TrayUpdateSender};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use reqwest::Client;
 use std::net::TcpListener;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+#[cfg(target_os = "windows")]
+use std::sync::atomic::AtomicIsize;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -53,6 +55,7 @@ mod win32_wake {
     unsafe extern "system" {
         pub fn ShowWindow(hwnd: isize, n_cmd_show: i32) -> i32;
         pub fn SetForegroundWindow(hwnd: isize) -> i32;
+        pub fn MonitorFromWindow(hwnd: isize, flags: u32) -> isize;
         pub fn InvalidateRect(hwnd: isize, rect: *const core::ffi::c_void, erase: i32) -> i32;
     }
 }
@@ -83,6 +86,14 @@ impl SharedRepaintHandle {
     #[cfg(target_os = "windows")]
     pub fn set_hwnd(&self, hwnd: isize) {
         self.hwnd.store(hwnd, Ordering::Relaxed);
+    }
+
+    /// True when the window touches no monitor (e.g. its saved position was on an unplugged one).
+    #[cfg(target_os = "windows")]
+    pub fn is_off_screen(&self) -> bool {
+        const MONITOR_DEFAULTTONULL: u32 = 0;
+        let h = self.hwnd.load(Ordering::Relaxed);
+        h != 0 && unsafe { win32_wake::MonitorFromWindow(h, MONITOR_DEFAULTTONULL) == 0 }
     }
 
     pub fn set_visible(&self, visible: bool) {
@@ -149,7 +160,7 @@ pub fn spawn_background_runtime(
     state: SharedDashboardState,
     repaint: Arc<SharedRepaintHandle>,
     tray_update_tx: TrayUpdateSender,
-    instance_listener: TcpListener,
+    instance_listener: Option<TcpListener>,
     tray_action_tx: std::sync::mpsc::Sender<TrayAction>,
 ) -> (
     mpsc::UnboundedSender<PollerCommand>,
@@ -199,15 +210,13 @@ pub fn spawn_background_runtime(
 
             rt.block_on(async move {
                 // Run the single-instance TCP wakeup listener on the same thread (0 extra OS threads).
-                let wakeup_repaint = repaint.clone();
-                tokio::spawn(async move {
-                    instance::run_wakeup_listener(
-                        instance_listener,
+                if let Some(listener) = instance_listener {
+                    tokio::spawn(instance::run_wakeup_listener(
+                        listener,
                         tray_action_tx,
-                        wakeup_repaint,
-                    )
-                    .await;
-                });
+                        repaint.clone(),
+                    ));
+                }
 
                 let mut config = initial_config;
                 let mut interval_secs = config.refresh_interval_secs.clamp(10, 86_400);
@@ -228,6 +237,7 @@ pub fn spawn_background_runtime(
         .await;
 
         let mut last_poll_wall: DateTime<Utc> = Utc::now();
+        let mut last_forced = tokio::time::Instant::now();
         let mut heartbeat = tokio::time::interval(Duration::from_secs(5));
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -278,6 +288,10 @@ pub fn spawn_background_runtime(
                         break;
                     };
                     match cmd {
+                        // Requests that queued up during a forced refresh (e.g. holding F5) are
+                        // already satisfied; replaying each one only invites HTTP 429s.
+                        PollerCommand::ForceRefresh
+                            if last_forced.elapsed() < Duration::from_secs(2) => {}
                         PollerCommand::ForceRefresh => {
                             claude_backoff_until = None;
                             run_refresh(
@@ -292,6 +306,7 @@ pub fn spawn_background_runtime(
                             )
                             .await;
                             last_poll_wall = Utc::now();
+                            last_forced = tokio::time::Instant::now();
                         }
                         PollerCommand::RefreshProvider(provider) => {
                             if provider == ProviderId::Claude {
@@ -689,7 +704,7 @@ fn apply_provider_update(
     now: DateTime<Utc>,
 ) -> bool {
     let mut hist_dirty = false;
-    if matches!(incoming.status, ProviderStatus::Connected) {
+    if matches!(incoming.status, ProviderStatus::Connected) && !incoming.is_demo() {
         hist_dirty = guard.history.record_snapshot(&incoming, now);
     }
     let existing = guard.get_mut(incoming.provider);
@@ -760,5 +775,21 @@ fn build_tray_update(state: &DashboardState, config: &AppConfig) -> TrayUpdate {
         tooltip,
         levels,
         low_alert,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn demo_snapshots_stay_out_of_history() {
+        let mut state = DashboardState::new();
+        let mut snap = providers::demo_snapshot(ProviderId::Claude);
+        assert!(!apply_provider_update(&mut state, snap.clone(), Utc::now()));
+        assert!(state.history.by_provider.is_empty());
+
+        snap.auth_source = None;
+        assert!(apply_provider_update(&mut state, snap, Utc::now()));
     }
 }

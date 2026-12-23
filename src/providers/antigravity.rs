@@ -67,7 +67,12 @@ pub async fn fetch(custom_binary: Option<&str>) -> ProviderSnapshot {
 
     let output = tokio::time::timeout(
         Duration::from_secs(20),
-        agy_command(&binary).args(["usage", "--json"]).output(),
+        // Without kill_on_drop, a hung `agy` would outlive the timeout and pile up every poll.
+        agy_command(&binary)
+            .args(["usage", "--json"])
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output(),
     )
     .await;
 
@@ -266,16 +271,17 @@ fn short_group_name(id: Option<&str>, desc: Option<&str>) -> String {
 
 fn parse_window_kind(id: &str) -> WindowKind {
     let lower = id.to_lowercase();
-    if lower.contains("5") || lower.contains("five") {
+    // Check longer windows first so a version number ("gemini-2.5-weekly") isn't read as "5-hour".
+    if lower.contains("week") || lower.contains("7d") || lower.contains("seven") {
+        WindowKind::Weekly
+    } else if lower.contains("month") || lower.contains("30d") {
+        WindowKind::Monthly
+    } else if lower.contains("day") || lower.contains("daily") || lower.contains("24h") {
+        WindowKind::Daily
+    } else if lower.contains('5') || lower.contains("five") {
         WindowKind::FiveHour
     } else if lower.contains("hour") || lower == "1h" {
         WindowKind::Hourly
-    } else if lower.contains("week") || lower.contains("7d") || lower.contains("seven") {
-        WindowKind::Weekly
-    } else if lower.contains("day") || lower.contains("daily") || lower == "24h" {
-        WindowKind::Daily
-    } else if lower.contains("month") || lower.contains("30d") {
-        WindowKind::Monthly
     } else {
         WindowKind::Custom(id.to_string())
     }
@@ -298,6 +304,15 @@ fn error_snapshot(msg: String) -> ProviderSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_kind_ignores_model_version_digits() {
+        assert_eq!(parse_window_kind("gemini-2.5-weekly"), WindowKind::Weekly);
+        assert_eq!(parse_window_kind("gemini-2.5-daily"), WindowKind::Daily);
+        assert_eq!(parse_window_kind("five-hour"), WindowKind::FiveHour);
+        assert_eq!(parse_window_kind("5h"), WindowKind::FiveHour);
+        assert_eq!(parse_window_kind("hourly"), WindowKind::Hourly);
+    }
 
     #[test]
     fn parses_agy_usage_json_response() {
