@@ -430,7 +430,7 @@ pub fn render(app: &mut UsageMonitorApp, ctx: &egui::Context, ui: &mut egui::Ui)
                 .corner_radius(CornerRadius::same(6));
 
                 if ui.add(quit_btn).clicked() {
-                    let _ = crate::config::save_config(&app.config);
+                    app.persist_config();
                     app.allow_exit = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }

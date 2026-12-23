@@ -104,11 +104,10 @@ pub fn render(app: &mut UsageMonitorApp, _ctx: &egui::Context, ui: &mut egui::Ui
             });
     });
 
-    if let Some(idx) = toggle_collapse {
-        if let Some(slot) = app.collapsed_providers.get_mut(idx) {
+    if let Some(idx) = toggle_collapse
+        && let Some(slot) = app.collapsed_providers.get_mut(idx) {
             *slot = !*slot;
         }
-    }
     if let Some(pid) = sign_in_requested {
         app.open_auth_for(pid);
     }
@@ -121,8 +120,8 @@ pub fn render(app: &mut UsageMonitorApp, _ctx: &egui::Context, ui: &mut egui::Ui
         ui.set_clip_rect(footer_rect);
 
         // Optional "Best headroom" quick recommendation bar in expanded mode
-        if !app.config.compact_mode {
-            if let Some((best_pid, best_rem)) = best_headroom {
+        if !app.config.compact_mode
+            && let Some((best_pid, best_rem)) = best_headroom {
                 let accent = provider_accent_color(best_pid);
                 ui.horizontal(|ui| {
                     let (dot_rect, _) = ui.allocate_exact_size(vec2(7.0, 7.0), Sense::hover());
@@ -146,7 +145,6 @@ pub fn render(app: &mut UsageMonitorApp, _ctx: &egui::Context, ui: &mut egui::Ui
                 });
                 ui.add_space(3.0);
             }
-        }
 
         // Subtle hairline refresh-cycle progress bar above footer
         draw_refresh_progress_hairline(

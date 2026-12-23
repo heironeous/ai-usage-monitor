@@ -21,17 +21,13 @@ pub fn find_agy_binary(custom_path: Option<&str>) -> Option<PathBuf> {
         .map(ToString::to_string);
 
     let mutex = CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = mutex.lock() {
-        if let Some(entry) = guard.as_ref() {
-            if entry.custom_key == key {
-                if let Some(ref p) = entry.resolved {
-                    if p.is_file() {
+    if let Ok(guard) = mutex.lock()
+        && let Some(entry) = guard.as_ref()
+            && entry.custom_key == key
+                && let Some(ref p) = entry.resolved
+                    && p.is_file() {
                         return Some(p.clone());
                     }
-                }
-            }
-        }
-    }
 
     let resolved = resolve_agy_binary_uncached(key.as_deref());
     if let Ok(mut guard) = mutex.lock() {

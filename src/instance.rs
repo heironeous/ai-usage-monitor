@@ -31,21 +31,27 @@ impl IpcCommand {
 pub enum InstanceLock {
     Primary(TcpListener),
     SecondaryNotified,
+    /// The port is unusable but no other instance answers (e.g. reserved by the OS).
+    Unavailable,
 }
 
 pub fn acquire_or_notify(cmd: IpcCommand) -> InstanceLock {
     match TcpListener::bind(INSTANCE_ADDR) {
         Ok(listener) => InstanceLock::Primary(listener),
-        Err(_) => {
-            if let Ok(mut stream) = TcpStream::connect_timeout(
-                &INSTANCE_ADDR.parse().expect("valid loopback addr"),
-                Duration::from_millis(400),
-            ) {
+        Err(err) => match TcpStream::connect_timeout(
+            &INSTANCE_ADDR.parse().expect("valid loopback addr"),
+            Duration::from_millis(400),
+        ) {
+            Ok(mut stream) => {
                 let _ = stream.write_all(cmd.as_wire());
                 let _ = stream.flush();
+                InstanceLock::SecondaryNotified
             }
-            InstanceLock::SecondaryNotified
-        }
+            Err(_) => {
+                tracing::warn!("Single-instance port {INSTANCE_ADDR} unavailable: {err}");
+                InstanceLock::Unavailable
+            }
+        },
     }
 }
 
@@ -62,7 +68,12 @@ pub async fn run_wakeup_listener(
         return;
     };
 
-    while let Ok((mut stream, _)) = listener.accept().await {
+    loop {
+        // One failed accept (e.g. a client that reset early) must not end remote control for good.
+        let Ok((mut stream, _)) = listener.accept().await else {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            continue;
+        };
         let mut buf = [0u8; 24];
         if let Ok(Ok(n)) = tokio::time::timeout(
             Duration::from_millis(250),

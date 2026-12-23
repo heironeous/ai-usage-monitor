@@ -4,7 +4,9 @@ use anyhow::{Context, Result};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 /// Visual color theme preset for the transparent HUD overlay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -191,6 +193,56 @@ pub fn history_file_path() -> PathBuf {
     app_config_dir().join("history.json")
 }
 
+/// Replace `path` atomically (temp file + rename) so a crash mid-write can't leave a truncated file.
+/// The temp file is owner-only on Unix from creation, so credentials are never briefly readable.
+fn write_atomic(path: &Path, contents: &str) -> Result<()> {
+    static WRITE_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    }
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    // A stale temp file would keep its old permissions.
+    let _ = fs::remove_file(&tmp);
+
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(&tmp)
+        .with_context(|| format!("create {}", tmp.display()))?;
+    file.write_all(contents.as_bytes())
+        .and_then(|()| file.sync_all())
+        .with_context(|| format!("write {}", tmp.display()))?;
+    drop(file);
+    fs::rename(&tmp, path).with_context(|| format!("replace {}", path.display()))
+}
+
+/// Load a user-owned file, falling back to defaults. An unparsable file is copied aside first,
+/// because the next save would otherwise overwrite the user's settings or sign-ins for good.
+fn load_or_default<T: Default, E: std::fmt::Display>(
+    path: &Path,
+    parse: impl FnOnce(&str) -> std::result::Result<T, E>,
+) -> T {
+    let Ok(contents) = fs::read_to_string(path) else {
+        return T::default();
+    };
+    parse(&contents).unwrap_or_else(|err| {
+        let mut backup = path.as_os_str().to_owned();
+        backup.push(".invalid");
+        let _ = fs::copy(path, &backup);
+        tracing::warn!("Ignoring invalid {}: {err}", path.display());
+        T::default()
+    })
+}
+
 pub fn load_usage_history() -> UsageHistory {
     let path = history_file_path();
     match fs::read_to_string(&path) {
@@ -200,11 +252,8 @@ pub fn load_usage_history() -> UsageHistory {
 }
 
 pub fn save_usage_history(history: &UsageHistory) -> Result<()> {
-    let dir = app_config_dir();
-    fs::create_dir_all(&dir).with_context(|| format!("create config dir {}", dir.display()))?;
     let serialized = serde_json::to_string(history).context("serialize usage history")?;
-    fs::write(history_file_path(), serialized).context("write history.json")?;
-    Ok(())
+    write_atomic(&history_file_path(), &serialized)
 }
 
 pub fn load_usage_cache() -> Vec<ProviderSnapshot> {
@@ -216,55 +265,52 @@ pub fn load_usage_cache() -> Vec<ProviderSnapshot> {
 }
 
 pub fn save_usage_cache(snapshots: &[ProviderSnapshot]) -> Result<()> {
-    let dir = app_config_dir();
-    fs::create_dir_all(&dir).with_context(|| format!("create config dir {}", dir.display()))?;
     let cacheable: Vec<&ProviderSnapshot> = snapshots
         .iter()
-        .filter(|s| !s.buckets.is_empty())
+        .filter(|s| !s.buckets.is_empty() && !s.is_demo())
         .collect();
     let serialized = serde_json::to_string(&cacheable).context("serialize usage cache")?;
-    fs::write(cache_file_path(), serialized).context("write cache.json")?;
-    Ok(())
+    write_atomic(&cache_file_path(), &serialized)
 }
 
 pub fn load_config() -> AppConfig {
-    let path = config_file_path();
-    match fs::read_to_string(&path) {
-        Ok(contents) => toml::from_str(&contents).unwrap_or_default(),
-        Err(_) => AppConfig::default(),
-    }
+    load_or_default(&config_file_path(), toml::from_str)
 }
 
 pub fn save_config(cfg: &AppConfig) -> Result<()> {
-    let dir = app_config_dir();
-    fs::create_dir_all(&dir).with_context(|| format!("create config dir {}", dir.display()))?;
     let serialized = toml::to_string_pretty(cfg).context("serialize config to TOML")?;
-    fs::write(config_file_path(), serialized).context("write config.toml")?;
-    Ok(())
+    write_atomic(&config_file_path(), &serialized)
 }
 
 pub fn load_stored_credentials() -> StoredCredentials {
-    let path = credentials_file_path();
-    match fs::read_to_string(&path) {
-        Ok(contents) => serde_json::from_str(&contents).unwrap_or_default(),
-        Err(_) => StoredCredentials::default(),
-    }
+    load_or_default(&credentials_file_path(), |s| serde_json::from_str(s))
 }
 
 pub fn save_stored_credentials(creds: &StoredCredentials) -> Result<()> {
-    let dir = app_config_dir();
-    fs::create_dir_all(&dir).with_context(|| format!("create config dir {}", dir.display()))?;
-    let path = credentials_file_path();
     let serialized =
         serde_json::to_string_pretty(creds).context("serialize credentials to JSON")?;
-    fs::write(&path, serialized).context("write credentials.json")?;
+    write_atomic(&credentials_file_path(), &serialized)
+}
 
-    // Restrict file permissions to owner-only on Unix.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atomic_write_replaces_and_invalid_files_are_backed_up() {
+        let dir = std::env::temp_dir().join(format!("ai-usage-monitor-test-{}", std::process::id()));
+        let path = dir.join("config.toml");
+        write_atomic(&path, "first, much longer contents").unwrap();
+        write_atomic(&path, "not = [valid").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "not = [valid");
+        assert!(!dir.join("config.toml.tmp").exists());
+
+        let cfg: AppConfig = load_or_default(&path, toml::from_str);
+        assert_eq!(cfg.refresh_interval_secs, 60);
+        assert_eq!(
+            fs::read_to_string(dir.join("config.toml.invalid")).unwrap(),
+            "not = [valid"
+        );
+        fs::remove_dir_all(&dir).unwrap();
     }
-
-    Ok(())
 }

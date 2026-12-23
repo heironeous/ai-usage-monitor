@@ -49,7 +49,7 @@ impl AlertTracker {
         let mut events = Vec::new();
 
         for snap in snapshots {
-            if !matches!(snap.status, ProviderStatus::Connected) {
+            if !matches!(snap.status, ProviderStatus::Connected) || snap.is_demo() {
                 continue;
             }
             for bucket in &snap.buckets {
@@ -196,6 +196,12 @@ fn escape_xml(s: &str) -> String {
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&apos;")
+        // PowerShell also accepts these typographic quotes as string delimiters, so an unescaped
+        // one in a server-supplied label could break out of the single-quoted script literal.
+        .replace('\u{2018}', "&#8216;")
+        .replace('\u{2019}', "&#8217;")
+        .replace('\u{201A}', "&#8218;")
+        .replace('\u{201B}', "&#8219;")
 }
 
 #[cfg(test)]
@@ -245,6 +251,22 @@ mod tests {
         let ev2 = tracker.evaluate(&[snap(100.0, now)], &cfg, now);
         assert_eq!(ev2.len(), 1);
         assert!(ev2[0].title.contains("Reset"));
+    }
+
+    #[test]
+    fn escaping_neutralizes_powershell_smart_quotes() {
+        let out = escape_xml("a\u{2018}b\u{2019}c\u{201A}d\u{201B}e");
+        assert!(out.is_ascii(), "{out}");
+    }
+
+    #[test]
+    fn demo_data_never_notifies() {
+        let now = Utc::now();
+        let mut tracker = AlertTracker::default();
+        tracker.evaluate(&[snap(60.0, now)], &AppConfig::default(), now);
+        let mut demo = snap(5.0, now);
+        demo.auth_source = Some(crate::models::AuthSource::Demo);
+        assert!(tracker.evaluate(&[demo], &AppConfig::default(), now).is_empty());
     }
 
     #[test]

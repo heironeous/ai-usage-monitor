@@ -49,25 +49,17 @@ struct AgyBucket {
 
 pub async fn fetch(custom_binary: Option<&str>) -> ProviderSnapshot {
     let Some(binary) = find_agy_binary(custom_binary) else {
-        return ProviderSnapshot {
-            provider: ProviderId::Antigravity,
-            status: ProviderStatus::AuthRequired(
-                "Antigravity CLI (`agy`) not found. Install `agy` and run `agy login` (or set binary path in Settings)."
-                    .to_string(),
-            ),
-            auth_source: None,
-            plan_name: None,
-            account_label: None,
-            buckets: Vec::new(),
-            credits: None,
-            last_updated: None,
-            last_error: None,
-        };
+        return ProviderSnapshot::auth_required(ProviderId::Antigravity, "Antigravity CLI (`agy`) not found. Install `agy` and run `agy login` (or set binary path in Settings).");
     };
 
     let output = tokio::time::timeout(
         Duration::from_secs(20),
-        agy_command(&binary).args(["usage", "--json"]).output(),
+        // Without kill_on_drop, a hung `agy` would outlive the timeout and pile up every poll.
+        agy_command(&binary)
+            .args(["usage", "--json"])
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output(),
     )
     .await;
 
@@ -92,20 +84,7 @@ pub async fn fetch(custom_binary: Option<&str>) -> ProviderSnapshot {
             || combined.contains("unauthenticated")
             || combined.contains("auth")
         {
-            return ProviderSnapshot {
-                provider: ProviderId::Antigravity,
-                status: ProviderStatus::AuthRequired(
-                    "Antigravity CLI is not signed in. Click Sign In to authenticate via browser."
-                        .to_string(),
-                ),
-                auth_source: None,
-                plan_name: None,
-                account_label: None,
-                buckets: Vec::new(),
-                credits: None,
-                last_updated: None,
-                last_error: None,
-            };
+            return ProviderSnapshot::auth_required(ProviderId::Antigravity, "Antigravity CLI is not signed in. Click Sign In to authenticate via browser.");
         }
         let msg = if !stderr.is_empty() {
             stderr
@@ -133,31 +112,19 @@ pub fn parse_agy_usage_json(raw: &str, binary_display: String) -> Result<Provide
     let root: AgyRoot = serde_json::from_str(json_slice)
         .map_err(|e| format!("Failed to parse `agy usage --json`: {e}"))?;
 
-    if let Some(cmd) = &root.command {
-        if let Some(status) = &cmd.status {
-            if !status.eq_ignore_ascii_case("SUCCESS") && !status.eq_ignore_ascii_case("OK") {
+    if let Some(cmd) = &root.command
+        && let Some(status) = &cmd.status
+            && !status.eq_ignore_ascii_case("SUCCESS") && !status.eq_ignore_ascii_case("OK") {
                 let err_msg = cmd
                     .error
                     .clone()
                     .unwrap_or_else(|| format!("Antigravity returned status: {status}"));
                 let lower = err_msg.to_lowercase();
                 if lower.contains("auth") || lower.contains("login") || lower.contains("sign in") {
-                    return Ok(ProviderSnapshot {
-                        provider: ProviderId::Antigravity,
-                        status: ProviderStatus::AuthRequired(err_msg),
-                        auth_source: None,
-                        plan_name: None,
-                        account_label: None,
-                        buckets: Vec::new(),
-                        credits: None,
-                        last_updated: None,
-                        last_error: None,
-                    });
+                    return Ok(ProviderSnapshot::auth_required(ProviderId::Antigravity, err_msg));
                 }
                 return Err(err_msg);
             }
-        }
-    }
 
     let data = root.command.and_then(|c| c.data).or(root.data);
     let plan_name = data.as_ref().and_then(|d| d.plan.clone());
@@ -266,38 +233,38 @@ fn short_group_name(id: Option<&str>, desc: Option<&str>) -> String {
 
 fn parse_window_kind(id: &str) -> WindowKind {
     let lower = id.to_lowercase();
-    if lower.contains("5") || lower.contains("five") {
+    // Check longer windows first so a version number ("gemini-2.5-weekly") isn't read as "5-hour".
+    if lower.contains("week") || lower.contains("7d") || lower.contains("seven") {
+        WindowKind::Weekly
+    } else if lower.contains("month") || lower.contains("30d") {
+        WindowKind::Monthly
+    } else if lower.contains("day") || lower.contains("daily") || lower.contains("24h") {
+        WindowKind::Daily
+    } else if lower.contains('5') || lower.contains("five") {
         WindowKind::FiveHour
     } else if lower.contains("hour") || lower == "1h" {
         WindowKind::Hourly
-    } else if lower.contains("week") || lower.contains("7d") || lower.contains("seven") {
-        WindowKind::Weekly
-    } else if lower.contains("day") || lower.contains("daily") || lower == "24h" {
-        WindowKind::Daily
-    } else if lower.contains("month") || lower.contains("30d") {
-        WindowKind::Monthly
     } else {
         WindowKind::Custom(id.to_string())
     }
 }
 
 fn error_snapshot(msg: String) -> ProviderSnapshot {
-    ProviderSnapshot {
-        provider: ProviderId::Antigravity,
-        status: ProviderStatus::Error(msg.clone()),
-        auth_source: None,
-        plan_name: None,
-        account_label: None,
-        buckets: Vec::new(),
-        credits: None,
-        last_updated: None,
-        last_error: Some(msg),
-    }
+    ProviderSnapshot::error(ProviderId::Antigravity, None, msg)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_kind_ignores_model_version_digits() {
+        assert_eq!(parse_window_kind("gemini-2.5-weekly"), WindowKind::Weekly);
+        assert_eq!(parse_window_kind("gemini-2.5-daily"), WindowKind::Daily);
+        assert_eq!(parse_window_kind("five-hour"), WindowKind::FiveHour);
+        assert_eq!(parse_window_kind("5h"), WindowKind::FiveHour);
+        assert_eq!(parse_window_kind("hourly"), WindowKind::Hourly);
+    }
 
     #[test]
     fn parses_agy_usage_json_response() {
