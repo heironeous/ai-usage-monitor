@@ -26,6 +26,56 @@ env:
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 4
 
 jobs:
+  version:
+    name: Compute Release Version
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      version: ${{ steps.version.outputs.version }}
+      prev_tag: ${{ steps.version.outputs.prev_tag }}
+    steps:
+      - name: Checkout full git history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute next release tag
+        id: version
+        run: |
+          set -euo pipefail
+          git fetch --tags --force
+          PREV_TAG=$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n 1 || true)
+          BASE_VER=$(awk -F'"' '/^version[[:space:]]*=/{print $2; exit}' Cargo.toml)
+
+          if [ -z "$BASE_VER" ]; then
+            echo "Failed to read package version from Cargo.toml" >&2
+            exit 1
+          fi
+
+          CANDIDATE="v${BASE_VER}"
+          if git rev-parse -q --verify "refs/tags/${CANDIDATE}" >/dev/null 2>&1; then
+            IFS='.' read -r MAJ MIN _ <<< "$BASE_VER"
+            LATEST_SERIES=$(git tag --list "v${MAJ}.${MIN}.*" --sort=-v:refname | head -n 1 || true)
+            if [ -n "$LATEST_SERIES" ]; then
+              PATCH=${LATEST_SERIES##*.}
+              if [[ "$PATCH" =~ ^[0-9]+$ ]]; then
+                NEXT_PATCH=$((PATCH + 1))
+              else
+                NEXT_PATCH=1
+              fi
+              CANDIDATE="v${MAJ}.${MIN}.${NEXT_PATCH}"
+            fi
+            while git rev-parse -q --verify "refs/tags/${CANDIDATE}" >/dev/null 2>&1; do
+              NEXT_PATCH=$(( ${CANDIDATE##*.} + 1 ))
+              CANDIDATE="v${MAJ}.${MIN}.${NEXT_PATCH}"
+            done
+          fi
+
+          echo "tag=${CANDIDATE}" >> "$GITHUB_OUTPUT"
+          echo "version=${CANDIDATE#v}" >> "$GITHUB_OUTPUT"
+          echo "prev_tag=${PREV_TAG}" >> "$GITHUB_OUTPUT"
+          echo "Release tag: ${CANDIDATE} (previous: ${PREV_TAG:-none})"
+
   test:
     name: Unit Tests
     runs-on: ubuntu-latest
@@ -61,7 +111,10 @@ jobs:
 
   build-windows:
     name: Windows (.exe)
+    needs: version
     runs-on: windows-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -75,6 +128,16 @@ jobs:
           shared-key: windows-release
           cache-on-failure: true
 
+      # Runs after the cache step so the changing version doesn't affect the cache key.
+      # Cargo.lock must match Cargo.toml for --locked builds.
+      - name: Apply release version
+        shell: bash
+        run: |
+          set -euo pipefail
+          sed -i "0,/^version = \"[^\"]*\"/s//version = \"${VERSION}\"/" Cargo.toml
+          sed -i "/^name = \"ai-usage-monitor\"/{n;s/\"[^\"]*\"/\"${VERSION}\"/}" Cargo.lock
+          grep -q "^version = \"${VERSION}\"" Cargo.toml
+
       - name: Build Windows release executable
         run: cargo build --release --locked
 
@@ -82,20 +145,22 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path dist -Force | Out-Null
-          Copy-Item target/release/ai-usage-monitor.exe dist/ai-usage-monitor-windows-x86_64.exe
+          Copy-Item target/release/ai-usage-monitor.exe "dist/ai-usage-monitor-$env:VERSION-windows-x86_64.exe"
 
       - name: Upload Windows executable
         uses: actions/upload-artifact@v4
         with:
           name: ai-usage-monitor-windows-x86_64
-          path: dist/ai-usage-monitor-windows-x86_64.exe
+          path: dist/*.exe
           compression-level: 1
           if-no-files-found: error
 
   build-linux:
     name: Linux (.deb & .rpm)
+    needs: version
     runs-on: ubuntu-latest
     env:
+      VERSION: ${{ needs.version.outputs.version }}
       RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
     steps:
       - name: Checkout repository
@@ -121,6 +186,16 @@ jobs:
         with:
           shared-key: linux-release
           cache-on-failure: true
+
+      # Runs after the cache step so the changing version doesn't affect the cache key.
+      # Cargo.lock must match Cargo.toml for --locked builds.
+      - name: Apply release version
+        shell: bash
+        run: |
+          set -euo pipefail
+          sed -i "0,/^version = \"[^\"]*\"/s//version = \"${VERSION}\"/" Cargo.toml
+          sed -i "/^name = \"ai-usage-monitor\"/{n;s/\"[^\"]*\"/\"${VERSION}\"/}" Cargo.lock
+          grep -q "^version = \"${VERSION}\"" Cargo.toml
 
       - name: Install packaging tools (cargo-deb & cargo-generate-rpm)
         uses: taiki-e/install-action@v2
@@ -158,8 +233,12 @@ jobs:
 
   release:
     name: Tag & Publish GitHub Release
-    needs: [test, build-windows, build-linux]
+    needs: [version, test, build-windows, build-linux]
     runs-on: ubuntu-latest
+    env:
+      TAG: ${{ needs.version.outputs.tag }}
+      VERSION: ${{ needs.version.outputs.version }}
+      PREV_TAG: ${{ needs.version.outputs.prev_tag }}
     permissions:
       contents: write
     steps:
@@ -174,54 +253,15 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: Verify all release assets exist
+      - name: Verify all release assets exist with the release version
         run: |
           set -euo pipefail
           ls -la release-assets/
-          test "$(find release-assets -maxdepth 1 -name '*.exe' | wc -l)" -ge 1
-          test "$(find release-assets -maxdepth 1 -name '*.deb' | wc -l)" -ge 1
-          test "$(find release-assets -maxdepth 1 -name '*.rpm' | wc -l)" -ge 1
-
-      - name: Compute next release tag
-        id: version
-        run: |
-          set -euo pipefail
-          git fetch --tags --force
-          PREV_TAG=$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n 1 || true)
-          BASE_VER=$(awk -F'"' '/^version[[:space:]]*=/{print $2; exit}' Cargo.toml)
-
-          if [ -z "$BASE_VER" ]; then
-            echo "Failed to read package version from Cargo.toml" >&2
-            exit 1
-          fi
-
-          CANDIDATE="v${BASE_VER}"
-          if git rev-parse -q --verify "refs/tags/${CANDIDATE}" >/dev/null 2>&1; then
-            IFS='.' read -r MAJ MIN _ <<< "$BASE_VER"
-            LATEST_SERIES=$(git tag --list "v${MAJ}.${MIN}.*" --sort=-v:refname | head -n 1 || true)
-            if [ -n "$LATEST_SERIES" ]; then
-              PATCH=${LATEST_SERIES##*.}
-              if [[ "$PATCH" =~ ^[0-9]+$ ]]; then
-                NEXT_PATCH=$((PATCH + 1))
-              else
-                NEXT_PATCH=1
-              fi
-              CANDIDATE="v${MAJ}.${MIN}.${NEXT_PATCH}"
-            fi
-            while git rev-parse -q --verify "refs/tags/${CANDIDATE}" >/dev/null 2>&1; do
-              NEXT_PATCH=$(( ${CANDIDATE##*.} + 1 ))
-              CANDIDATE="v${MAJ}.${MIN}.${NEXT_PATCH}"
-            done
-          fi
-
-          echo "tag=${CANDIDATE}" >> "$GITHUB_OUTPUT"
-          echo "prev_tag=${PREV_TAG}" >> "$GITHUB_OUTPUT"
-          echo "Release tag: ${CANDIDATE} (previous: ${PREV_TAG:-none})"
+          test "$(find release-assets -maxdepth 1 -name "*-${VERSION}-*.exe" | wc -l)" -ge 1
+          test "$(find release-assets -maxdepth 1 -name "*_${VERSION}-*.deb" | wc -l)" -ge 1
+          test "$(find release-assets -maxdepth 1 -name "*-${VERSION}-*.rpm" | wc -l)" -ge 1
 
       - name: Generate release notes from commits
-        env:
-          TAG: ${{ steps.version.outputs.tag }}
-          PREV_TAG: ${{ steps.version.outputs.prev_tag }}
         run: |
           set -euo pipefail
           if [ -n "$PREV_TAG" ]; then
@@ -259,7 +299,6 @@ jobs:
       - name: Create annotated tag and publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.version.outputs.tag }}
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
