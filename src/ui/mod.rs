@@ -70,6 +70,7 @@ pub enum ActiveView {
     Auth(ProviderId),
 }
 
+#[derive(Default)]
 pub struct AuthFormState {
     pub claude_pending: Option<ClaudePendingAuth>,
     pub claude_code_input: String,
@@ -79,18 +80,6 @@ pub struct AuthFormState {
     pub status_banner: Option<(bool, String)>,
 }
 
-impl Default for AuthFormState {
-    fn default() -> Self {
-        Self {
-            claude_pending: None,
-            claude_code_input: String::new(),
-            manual_token_input: String::new(),
-            manual_account_id_input: String::new(),
-            show_manual_section: false,
-            status_banner: None,
-        }
-    }
-}
 
 pub struct UsageMonitorApp {
     pub config: AppConfig,
@@ -138,11 +127,10 @@ impl UsageMonitorApp {
         #[cfg(target_os = "windows")]
         {
             use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-            if let Ok(handle) = cc.window_handle() {
-                if let RawWindowHandle::Win32(win32) = handle.as_raw() {
+            if let Ok(handle) = cc.window_handle()
+                && let RawWindowHandle::Win32(win32) = handle.as_raw() {
                     repaint_handle.set_hwnd(win32.hwnd.get());
                 }
-            }
         }
         apply_dark_theme(&cc.egui_ctx);
 
@@ -298,6 +286,13 @@ impl UsageMonitorApp {
             self.apply_window_size_for_mode(ctx);
             ctx.request_repaint();
         }
+    }
+
+    fn toggle_compact(&mut self, ctx: &egui::Context) {
+        self.config.compact_mode = !self.config.compact_mode;
+        self.active_view = ActiveView::Overlay;
+        self.save_and_broadcast_config(ctx);
+        self.apply_window_size_for_mode(ctx);
     }
 
     pub fn snap_to_corner(&mut self, ctx: &egui::Context, corner: ScreenCorner) {
@@ -559,16 +554,14 @@ impl eframe::App for UsageMonitorApp {
         }
 
         // Clear expired toast after 5 seconds and expired scroll-opacity HUD pill.
-        if let Some((created, _, _)) = &self.toast {
-            if created.elapsed() > Duration::from_secs(5) {
+        if let Some((created, _, _)) = &self.toast
+            && created.elapsed() > Duration::from_secs(5) {
                 self.toast = None;
             }
-        }
-        if let Some(until) = self.opacity_hud_until {
-            if Instant::now() >= until {
+        if let Some(until) = self.opacity_hud_until
+            && Instant::now() >= until {
                 self.opacity_hud_until = None;
             }
-        }
 
         let palette = theme_palette(self.config.theme);
         let pointer_inside = ctx.input(|i| i.pointer.hover_pos().is_some());
@@ -873,10 +866,7 @@ impl UsageMonitorApp {
         }
         // Double-click title bar toggles Compact HUD <-> Expanded mode.
         if drag_resp.double_clicked() {
-            self.config.compact_mode = !self.config.compact_mode;
-            self.active_view = ActiveView::Overlay;
-            self.save_and_broadcast_config(ctx);
-            self.apply_window_size_for_mode(ctx);
+            self.toggle_compact(ctx);
         }
         // Scroll wheel over title bar smoothly adjusts overlay opacity (debounced disk write).
         if drag_resp.hovered() {
@@ -987,10 +977,7 @@ impl UsageMonitorApp {
             self.copy_usage_summary(ctx);
         }
         if ctx_toggle_compact {
-            self.config.compact_mode = !self.config.compact_mode;
-            self.active_view = ActiveView::Overlay;
-            self.save_and_broadcast_config(ctx);
-            self.apply_window_size_for_mode(ctx);
+            self.toggle_compact(ctx);
         }
         if ctx_toggle_top {
             self.config.always_on_top = !self.config.always_on_top;
@@ -1023,9 +1010,7 @@ impl UsageMonitorApp {
         ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
             ui.horizontal_centered(|ui| {
                 // Live glowing status dot (pulses softly when refreshing)
-                let dot_color = if self.config.click_through {
-                    Color32::from_rgb(56, 189, 248)
-                } else if is_refreshing {
+                let dot_color = if self.config.click_through || is_refreshing {
                     Color32::from_rgb(56, 189, 248)
                 } else {
                     Color32::from_rgb(52, 211, 153)
@@ -1155,10 +1140,7 @@ impl UsageMonitorApp {
                     )
                     .clicked()
                     {
-                        self.config.compact_mode = !self.config.compact_mode;
-                        self.active_view = ActiveView::Overlay;
-                        self.save_and_broadcast_config(ctx);
-                        self.apply_window_size_for_mode(ctx);
+                        self.toggle_compact(ctx);
                     }
 
                     // Always-on-top pin

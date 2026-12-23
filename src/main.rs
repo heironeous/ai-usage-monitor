@@ -90,12 +90,13 @@ fn main() -> eframe::Result<()> {
     };
 
     let mut cfg = if is_preview {
-        let mut c = config::AppConfig::default();
-        c.demo_mode = true;
-        c.overlay_opacity = 0.92;
-        c.window_size = [380.0, 808.0];
-        c.compact_size = [312.0, 330.0];
-        c
+        config::AppConfig {
+            demo_mode: true,
+            overlay_opacity: 0.92,
+            window_size: [380.0, 808.0],
+            compact_size: [312.0, 330.0],
+            ..Default::default()
+        }
     } else {
         config::load_config()
     };
@@ -172,11 +173,10 @@ fn main() -> eframe::Result<()> {
             WindowLevel::Normal
         });
 
-    if !is_preview {
-        if let Some([x, y]) = cfg.window_pos {
+    if !is_preview
+        && let Some([x, y]) = cfg.window_pos {
             viewport = viewport.with_position([x, y]);
         }
-    }
 
     let native_options = eframe::NativeOptions {
         viewport,

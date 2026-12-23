@@ -68,18 +68,17 @@ pub fn discover_all_credentials() -> Vec<ChatGptCredentials> {
     let mut candidates = Vec::new();
 
     let stored = config::load_stored_credentials();
-    if let Some(record) = stored.chatgpt {
-        if !record.access_token.trim().is_empty() {
+    if let Some(record) = stored.chatgpt
+        && !record.access_token.trim().is_empty() {
             candidates.push(ChatGptCredentials {
                 record,
                 source: AuthSource::BrowserOAuth,
             });
         }
-    }
 
     for path in cli_credential_paths() {
-        if let Ok(raw) = fs::read_to_string(&path) {
-            if let Ok(parsed) = serde_json::from_str::<CodexAuthFile>(&raw) {
+        if let Ok(raw) = fs::read_to_string(&path)
+            && let Ok(parsed) = serde_json::from_str::<CodexAuthFile>(&raw) {
                 let (access_token, refresh_token, id_token, explicit_account_id) =
                     if let Some(tokens) = parsed.tokens {
                         (
@@ -125,7 +124,6 @@ pub fn discover_all_credentials() -> Vec<ChatGptCredentials> {
                     source: AuthSource::CliSession(path.display().to_string()),
                 });
             }
-        }
     }
 
     candidates.sort_by(|a, b| {

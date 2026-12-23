@@ -42,31 +42,17 @@ struct ClaudeExtraUsage {
 pub async fn fetch(client: &Client) -> ProviderSnapshot {
     let candidates = claude_auth::discover_all_credentials();
     if candidates.is_empty() {
-        return ProviderSnapshot {
-            provider: ProviderId::Claude,
-            status: ProviderStatus::AuthRequired(
-                "No Claude Code CLI session found. Click Sign In to authenticate via browser."
-                    .to_string(),
-            ),
-            auth_source: None,
-            plan_name: None,
-            account_label: None,
-            buckets: Vec::new(),
-            credits: None,
-            last_updated: None,
-            last_error: None,
-        };
+        return ProviderSnapshot::auth_required(ProviderId::Claude, "No Claude Code CLI session found. Click Sign In to authenticate via browser.");
     }
 
     let mut last_auth_failure: Option<ProviderSnapshot> = None;
 
     for mut creds in candidates {
         // Proactively refresh if token is expired or expiring within 2 minutes.
-        if creds.record.is_expired_soon() && creds.record.refresh_token.is_some() {
-            if let Ok(refreshed) = claude_auth::refresh_access_token(client, &creds.record).await {
+        if creds.record.is_expired_soon() && creds.record.refresh_token.is_some()
+            && let Ok(refreshed) = claude_auth::refresh_access_token(client, &creds.record).await {
                 creds.record = refreshed;
             }
-        }
 
         let mut resp = match send_usage_request(client, &creds.record.access_token).await {
             Ok(r) => r,
@@ -78,8 +64,7 @@ pub async fn fetch(client: &Client) -> ProviderSnapshot {
         // Retry once after token refresh on 401/403.
         if matches!(resp.status(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
             && creds.record.refresh_token.is_some()
-        {
-            if let Ok(refreshed) = claude_auth::refresh_access_token(client, &creds.record).await {
+            && let Ok(refreshed) = claude_auth::refresh_access_token(client, &creds.record).await {
                 creds.record = refreshed;
                 match send_usage_request(client, &creds.record.access_token).await {
                     Ok(r) => resp = r,
@@ -91,7 +76,6 @@ pub async fn fetch(client: &Client) -> ProviderSnapshot {
                     }
                 }
             }
-        }
 
         let status = resp.status();
         if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
@@ -108,17 +92,7 @@ pub async fn fetch(client: &Client) -> ProviderSnapshot {
             } else {
                 format!("Claude auth error ({status}): {detail}")
             };
-            last_auth_failure = Some(ProviderSnapshot {
-                provider: ProviderId::Claude,
-                status: ProviderStatus::AuthRequired(msg.clone()),
-                auth_source: Some(creds.source),
-                plan_name: None,
-                account_label: None,
-                buckets: Vec::new(),
-                credits: None,
-                last_updated: None,
-                last_error: Some(msg),
-            });
+            last_auth_failure = Some(ProviderSnapshot::auth_rejected(ProviderId::Claude, creds.source, msg));
             // Try the next credential candidate (e.g. CLI vs Browser OAuth) before giving up.
             continue;
         }
@@ -155,19 +129,7 @@ pub async fn fetch(client: &Client) -> ProviderSnapshot {
         };
     }
 
-    last_auth_failure.unwrap_or_else(|| ProviderSnapshot {
-        provider: ProviderId::Claude,
-        status: ProviderStatus::AuthRequired(
-            "Claude session expired or unauthorized. Please sign in again via browser.".to_string(),
-        ),
-        auth_source: None,
-        plan_name: None,
-        account_label: None,
-        buckets: Vec::new(),
-        credits: None,
-        last_updated: None,
-        last_error: None,
-    })
+    last_auth_failure.unwrap_or_else(|| ProviderSnapshot::auth_required(ProviderId::Claude, "Claude session expired or unauthorized. Please sign in again via browser."))
 }
 
 async fn send_usage_request(
@@ -211,8 +173,8 @@ pub fn parse_claude_usage_json(raw: &str, source: AuthSource) -> Result<Provider
                        group: Option<&str>,
                        kind: WindowKind,
                        w: Option<ClaudeWindow>| {
-        if let Some(win) = w {
-            if let Some(utilization) = win.utilization {
+        if let Some(win) = w
+            && let Some(utilization) = win.utilization {
                 let resets_at = win
                     .resets_at
                     .as_deref()
@@ -226,7 +188,6 @@ pub fn parse_claude_usage_json(raw: &str, source: AuthSource) -> Result<Provider
                     resets_at,
                 ));
             }
-        }
     };
 
     push_window(
@@ -307,17 +268,7 @@ pub fn parse_claude_usage_json(raw: &str, source: AuthSource) -> Result<Provider
 }
 
 fn error_snapshot(source: AuthSource, msg: String) -> ProviderSnapshot {
-    ProviderSnapshot {
-        provider: ProviderId::Claude,
-        status: ProviderStatus::Error(msg.clone()),
-        auth_source: Some(source),
-        plan_name: None,
-        account_label: None,
-        buckets: Vec::new(),
-        credits: None,
-        last_updated: None,
-        last_error: Some(msg),
-    }
+    ProviderSnapshot::error(ProviderId::Claude, Some(source), msg)
 }
 
 #[cfg(test)]

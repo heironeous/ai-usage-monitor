@@ -33,17 +33,7 @@ pub async fn fetch_provider(
     };
 
     if !enabled {
-        return ProviderSnapshot {
-            provider,
-            status: ProviderStatus::Disabled,
-            auth_source: None,
-            plan_name: None,
-            account_label: None,
-            buckets: Vec::new(),
-            credits: None,
-            last_updated: None,
-            last_error: None,
-        };
+        return ProviderSnapshot::with_status(provider, ProviderStatus::Disabled);
     }
 
     let snapshot = match provider {
