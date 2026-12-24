@@ -159,6 +159,7 @@ fn main() -> eframe::Result<()> {
     };
 
     let mut viewport = ViewportBuilder::default()
+        .with_app_id("ai-usage-monitor")
         .with_title("AI Usage Monitor")
         .with_inner_size(initial_size)
         .with_min_inner_size([250.0, 140.0])
@@ -177,27 +178,134 @@ fn main() -> eframe::Result<()> {
             viewport = viewport.with_position([x, y]);
         }
 
-    let native_options = eframe::NativeOptions {
-        viewport,
-        ..Default::default()
-    };
-
     let screenshot_path = cli.screenshot;
-    eframe::run_native(
-        "AI Usage Monitor",
-        native_options,
-        Box::new(move |cc| {
-            Ok(Box::new(UsageMonitorApp::new(
-                cc,
-                cfg,
-                shared_state,
-                poller_tx,
-                feedback_rx,
-                tray_controller,
-                repaint_handle,
-                screenshot_path,
-                is_preview,
-            )))
-        }),
-    )
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let init_state = Rc::new(RefCell::new(Some((
+            cfg,
+            shared_state,
+            poller_tx,
+            feedback_rx,
+            tray_controller,
+            repaint_handle,
+            screenshot_path,
+            is_preview,
+        ))));
+
+        let run_with_options = |native_options: eframe::NativeOptions| -> eframe::Result<()> {
+            let init_slot = Rc::clone(&init_state);
+            eframe::run_native(
+                "AI Usage Monitor",
+                native_options,
+                Box::new(move |cc| {
+                    let (
+                        cfg,
+                        shared_state,
+                        poller_tx,
+                        feedback_rx,
+                        tray_controller,
+                        repaint_handle,
+                        screenshot_path,
+                        is_preview,
+                    ) = init_slot
+                        .borrow_mut()
+                        .take()
+                        .expect("app creator invoked once");
+                    Ok(Box::new(UsageMonitorApp::new(
+                        cc,
+                        cfg,
+                        shared_state,
+                        poller_tx,
+                        feedback_rx,
+                        tray_controller,
+                        repaint_handle,
+                        screenshot_path,
+                        is_preview,
+                    )))
+                }),
+            )
+        };
+
+        let forced_backend = std::env::var("WINIT_UNIX_BACKEND")
+            .ok()
+            .map(|v| v.trim().to_ascii_lowercase());
+        let has_display = std::env::var("DISPLAY")
+            .ok()
+            .is_some_and(|v| !v.is_empty());
+        let has_wayland = std::env::var("WAYLAND_DISPLAY")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var("WAYLAND_SOCKET").ok())
+            .is_some_and(|v| !v.is_empty());
+
+        // On Wayland desktops (such as Fedora Workstation / GNOME), Wayland's xdg-shell does not
+        // support Always-on-Top, programmatic positioning, or hiding to tray. Prefer X11/XWayland
+        // whenever DISPLAY is available (unless WINIT_UNIX_BACKEND=wayland) and fall back cleanly
+        // to Wayland if X11 cannot connect.
+        let prefer_x11 = match forced_backend.as_deref() {
+            Some("wayland") => false,
+            Some("x11") => true,
+            _ => has_display,
+        };
+
+        if prefer_x11 {
+            let x11_options = eframe::NativeOptions {
+                viewport: viewport.clone(),
+                event_loop_builder: Some(Box::new(|builder| {
+                    use winit::platform::x11::EventLoopBuilderExtX11;
+                    builder.with_x11();
+                })),
+                ..Default::default()
+            };
+            match run_with_options(x11_options) {
+                Ok(()) => return Ok(()),
+                Err(err)
+                    if init_state.borrow().is_some()
+                        && has_wayland
+                        && forced_backend.as_deref() != Some("x11") =>
+                {
+                    tracing::warn!(
+                        "X11/XWayland backend unavailable ({err}); falling back to Wayland"
+                    );
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        let native_options = eframe::NativeOptions {
+            viewport,
+            ..Default::default()
+        };
+        run_with_options(native_options)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let native_options = eframe::NativeOptions {
+            viewport,
+            ..Default::default()
+        };
+
+        eframe::run_native(
+            "AI Usage Monitor",
+            native_options,
+            Box::new(move |cc| {
+                Ok(Box::new(UsageMonitorApp::new(
+                    cc,
+                    cfg,
+                    shared_state,
+                    poller_tx,
+                    feedback_rx,
+                    tray_controller,
+                    repaint_handle,
+                    screenshot_path,
+                    is_preview,
+                )))
+            }),
+        )
+    }
 }

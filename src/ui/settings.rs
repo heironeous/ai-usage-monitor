@@ -113,6 +113,18 @@ pub fn render(app: &mut UsageMonitorApp, ctx: &egui::Context, ui: &mut egui::Ui)
                 {
                     changed = true;
                 }
+                if app.is_wayland {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(
+                                "Running on pure Wayland without XWayland — use your window menu (Alt+Space → Always on Top).",
+                            )
+                            .size(9.5)
+                            .color(palette.text_muted),
+                        )
+                        .wrap(),
+                    );
+                }
 
                 if ui
                     .checkbox(
@@ -154,10 +166,18 @@ pub fn render(app: &mut UsageMonitorApp, ctx: &egui::Context, ui: &mut egui::Ui)
                     changed = true;
                 }
 
+                let tray_ok = app.tray_available();
                 if ui
-                    .checkbox(
-                        &mut app.config.click_through,
-                        "Click-through overlay (disable via system tray)",
+                    .add_enabled(
+                        tray_ok,
+                        egui::Checkbox::new(
+                            &mut app.config.click_through,
+                            if tray_ok {
+                                "Click-through overlay (disable via system tray)"
+                            } else {
+                                "Click-through overlay (requires an active system tray)"
+                            },
+                        ),
                     )
                     .changed()
                 {
@@ -233,6 +253,26 @@ pub fn render(app: &mut UsageMonitorApp, ctx: &egui::Context, ui: &mut egui::Ui)
                     .changed()
                 {
                     changed = true;
+                }
+
+                #[cfg(target_os = "linux")]
+                {
+                    ui.add_space(2.0);
+                    let (tray_status, tray_color) = if app.tray_available() {
+                        (
+                            "System tray agent: Active (StatusNotifierItem)",
+                            Color32::from_rgb(52, 211, 153),
+                        )
+                    } else {
+                        (
+                            "System tray agent: No tray host detected (on GNOME, install AppIndicator extension)",
+                            palette.text_muted,
+                        )
+                    };
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(tray_status).size(9.5).color(tray_color))
+                            .wrap(),
+                    );
                 }
 
                 if ui
@@ -361,13 +401,15 @@ pub fn render(app: &mut UsageMonitorApp, ctx: &egui::Context, ui: &mut egui::Ui)
                 );
             });
             ui.add_space(4.0);
+            #[cfg(target_os = "windows")]
+            let shortcuts_hint = "Shortcuts: Ctrl+Alt+U toggle overlay · F5 refresh · Ctrl+C copy summary · Right-click header for quick menu · CLI: --toggle / --refresh.";
+            #[cfg(not(target_os = "windows"))]
+            let shortcuts_hint = "Shortcuts: F5 refresh · Ctrl+C copy summary · Right-click header for quick menu · CLI: --toggle / --refresh.";
             ui.add(
                 egui::Label::new(
-                    egui::RichText::new(
-                        "Shortcuts: Ctrl+Alt+U toggle overlay · F5 refresh · Ctrl+C copy summary · Right-click header for quick menu · CLI: --toggle / --refresh.",
-                    )
-                    .size(9.5)
-                    .color(Color32::from_rgb(100, 116, 139)),
+                    egui::RichText::new(shortcuts_hint)
+                        .size(9.5)
+                        .color(Color32::from_rgb(100, 116, 139)),
                 )
                 .wrap(),
             );

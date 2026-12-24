@@ -108,6 +108,13 @@ pub struct UsageMonitorApp {
     /// Compact mode was suspended to show Settings/Sign-in; restore it on return.
     restore_compact: bool,
     pending_mode_resize: bool,
+    /// True when running natively on Wayland (no X11/XWayland), where the compositor restricts
+    /// programmatic always-on-top, positioning, and hiding the window.
+    pub is_wayland: bool,
+    last_tray_available: bool,
+    /// Delayed viewport flag re-sync (X11/Mutter may ignore `_NET_WM_STATE_ABOVE` sent before
+    /// `MapNotify` finishes right after initial launch or unhide).
+    reapply_viewport_at: Option<Instant>,
 }
 
 impl UsageMonitorApp {
@@ -124,14 +131,29 @@ impl UsageMonitorApp {
         read_only_config: bool,
     ) -> Self {
         repaint_handle.set_context(cc.egui_ctx.clone());
-        #[cfg(target_os = "windows")]
+        #[allow(unused_mut)]
+        let mut is_wayland = false;
         {
-            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-            if let Ok(handle) = cc.window_handle()
-                && let RawWindowHandle::Win32(win32) = handle.as_raw() {
-                    repaint_handle.set_hwnd(win32.hwnd.get());
+            use raw_window_handle::HasWindowHandle as _;
+            if let Ok(handle) = cc.window_handle() {
+                match handle.as_raw() {
+                    #[cfg(target_os = "windows")]
+                    raw_window_handle::RawWindowHandle::Win32(win32) => {
+                        repaint_handle.set_hwnd(win32.hwnd.get());
+                    }
+                    #[cfg(target_os = "linux")]
+                    raw_window_handle::RawWindowHandle::Wayland(_) => {
+                        is_wayland = true;
+                    }
+                    _ => {}
                 }
+            }
         }
+        #[cfg(target_os = "linux")]
+        tracing::info!(
+            "Linux window backend: {}",
+            if is_wayland { "Wayland" } else { "X11/XWayland" }
+        );
         apply_dark_theme(&cc.egui_ctx);
 
         let agy_path_draft = config
@@ -139,6 +161,7 @@ impl UsageMonitorApp {
             .agy_binary_path
             .clone()
             .unwrap_or_default();
+        let initial_tray_available = tray.is_available();
 
         Self {
             config,
@@ -165,6 +188,9 @@ impl UsageMonitorApp {
             read_only_config,
             restore_compact: false,
             pending_mode_resize: false,
+            is_wayland,
+            last_tray_available: initial_tray_available,
+            reapply_viewport_at: None,
         }
     }
 
@@ -220,6 +246,19 @@ impl UsageMonitorApp {
         self.sync_viewport_flags(ctx);
     }
 
+    pub fn tray_available(&self) -> bool {
+        self.tray.is_available()
+    }
+
+    pub fn can_hide_to_tray(&self) -> bool {
+        self.tray_available() && !self.is_wayland
+    }
+
+    /// Click-through is only applied when a system tray is active so the user can always disable it.
+    pub fn effective_click_through(&self) -> bool {
+        self.config.click_through && self.tray_available()
+    }
+
     pub fn sync_viewport_flags(&self, ctx: &egui::Context) {
         let level = if self.config.always_on_top {
             WindowLevel::AlwaysOnTop
@@ -227,8 +266,20 @@ impl UsageMonitorApp {
             WindowLevel::Normal
         };
         ctx.send_viewport_cmd(ViewportCommand::WindowLevel(level));
-        ctx.send_viewport_cmd(ViewportCommand::MousePassthrough(self.config.click_through));
+        ctx.send_viewport_cmd(ViewportCommand::MousePassthrough(
+            self.effective_click_through(),
+        ));
     }
+
+    #[cfg(target_os = "linux")]
+    fn schedule_viewport_resync(&mut self) {
+        if !self.is_wayland {
+            self.reapply_viewport_at = Some(Instant::now() + Duration::from_millis(120));
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn schedule_viewport_resync(&mut self) {}
 
     pub fn required_compact_height(&self) -> f32 {
         let state = read_dashboard_snapshot(&self.state);
@@ -340,7 +391,7 @@ impl UsageMonitorApp {
             visible: self.is_visible,
             compact: self.config.compact_mode,
             always_on_top: self.config.always_on_top,
-            click_through: self.config.click_through,
+            click_through: self.effective_click_through(),
             global_hotkey_enabled: self.config.global_hotkey_enabled,
         }
     }
@@ -382,10 +433,23 @@ impl UsageMonitorApp {
         while let Ok(action) = self.tray.action_rx.try_recv() {
             match action {
                 TrayAction::SetVisible(visible) => {
+                    if !visible && !self.can_hide_to_tray() {
+                        ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+                        continue;
+                    }
                     self.is_visible = visible;
                     self.repaint_handle.set_visible(visible);
                     ctx.send_viewport_cmd(ViewportCommand::Visible(visible));
                     if visible {
+                        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                        #[cfg(target_os = "linux")]
+                        if !self.is_wayland
+                            && let Some([x, y]) = self.config.window_pos
+                        {
+                            ctx.send_viewport_cmd(ViewportCommand::OuterPosition(egui::pos2(x, y)));
+                        }
+                        self.sync_viewport_flags(ctx);
+                        self.schedule_viewport_resync();
                         ctx.send_viewport_cmd(ViewportCommand::Focus);
                     }
                 }
@@ -402,9 +466,16 @@ impl UsageMonitorApp {
                     self.save_and_broadcast_config(ctx);
                 }
                 TrayAction::ToggleClickThrough => {
+                    if !self.config.click_through && !self.tray_available() {
+                        self.push_toast(
+                            true,
+                            "Click-through requires an active system tray to disable".to_string(),
+                        );
+                        continue;
+                    }
                     self.config.click_through = !self.config.click_through;
                     self.save_and_broadcast_config(ctx);
-                    let msg = if self.config.click_through {
+                    let msg = if self.effective_click_through() {
                         "Click-through ON (disable from tray icon)".to_string()
                     } else {
                         "Click-through OFF".to_string()
@@ -424,8 +495,10 @@ impl UsageMonitorApp {
                     self.active_view = ActiveView::Settings;
                     self.ensure_non_compact_size();
                     self.sync_viewport_flags(ctx);
+                    self.schedule_viewport_resync();
                     self.apply_window_size_for_mode(ctx);
                     ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(ViewportCommand::Focus);
                 }
                 TrayAction::Quit => {
@@ -506,6 +579,7 @@ impl eframe::App for UsageMonitorApp {
         if !self.initialized_viewport {
             self.initialized_viewport = true;
             self.sync_viewport_flags(ctx);
+            self.schedule_viewport_resync();
             self.apply_window_size_for_mode(ctx);
             #[cfg(target_os = "windows")]
             if self.repaint_handle.is_off_screen() {
@@ -513,11 +587,46 @@ impl eframe::App for UsageMonitorApp {
             }
         }
 
-        // Intercept OS close button so the app hides to the system tray instead of exiting.
+        if let Some(due) = self.reapply_viewport_at
+            && Instant::now() >= due
+        {
+            self.reapply_viewport_at = None;
+            if self.is_visible {
+                self.sync_viewport_flags(ctx);
+            }
+        }
+
+        // React if the Linux system tray host appears or disappears dynamically.
+        let tray_now = self.tray_available();
+        if tray_now != self.last_tray_available {
+            self.last_tray_available = tray_now;
+            if !tray_now {
+                if !self.is_visible {
+                    self.is_visible = true;
+                    self.repaint_handle.set_visible(true);
+                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                    self.schedule_viewport_resync();
+                }
+                if self.config.click_through {
+                    self.sync_viewport_flags(ctx);
+                }
+            } else if self.config.click_through {
+                self.sync_viewport_flags(ctx);
+            }
+        }
+
+        // Intercept OS close button: hide to system tray when a tray host is active,
+        // otherwise exit cleanly so the window cannot become unreachable.
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_exit {
-            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            self.is_visible = false;
-            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            if self.can_hide_to_tray() {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                self.is_visible = false;
+                ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            } else {
+                self.persist_config();
+                self.allow_exit = true;
+            }
         }
 
         self.handle_tray_actions(ctx);
@@ -564,11 +673,12 @@ impl eframe::App for UsageMonitorApp {
             }
 
         let palette = theme_palette(self.config.theme);
+        let click_through_active = self.effective_click_through();
         let pointer_inside = ctx.input(|i| i.pointer.hover_pos().is_some());
         let base_opacity = self.config.overlay_opacity.clamp(0.20, 0.98);
         let effective_opacity = if self.config.hover_brighten
             && pointer_inside
-            && !self.config.click_through
+            && !click_through_active
         {
             base_opacity.max(0.95)
         } else {
@@ -582,7 +692,7 @@ impl eframe::App for UsageMonitorApp {
             alpha,
         );
         let border_alpha = ((effective_opacity + 0.15).min(1.0) * 155.0) as u8;
-        let border_color = if self.config.click_through {
+        let border_color = if click_through_active {
             Color32::from_rgba_unmultiplied(56, 189, 248, 210)
         } else {
             Color32::from_rgba_unmultiplied(
@@ -620,7 +730,7 @@ impl eframe::App for UsageMonitorApp {
                     CornerRadius::same(corner_r as u8),
                     bg_fill,
                     Stroke::new(
-                        if self.config.click_through { 1.5_f32 } else { 1.0_f32 },
+                        if click_through_active { 1.5_f32 } else { 1.0_f32 },
                         border_color,
                     ),
                     egui::StrokeKind::Inside,
@@ -759,6 +869,8 @@ impl eframe::App for UsageMonitorApp {
         let repaint_delay = if snapshot.is_refreshing {
             // Smooth 30fps refresh spinner animation only while actively polling (~0.5s)
             Duration::from_millis(33)
+        } else if self.reapply_viewport_at.is_some() {
+            Duration::from_millis(60)
         } else if self.opacity_hud_until.is_some() {
             Duration::from_millis(250)
         } else if self.toast.is_some()
@@ -778,7 +890,7 @@ impl UsageMonitorApp {
     /// Enable native OS resizing from the edges and corners of the frameless overlay,
     /// plus draw a subtle corner grip in the bottom-right corner.
     fn handle_window_resize(&mut self, ctx: &egui::Context) {
-        if self.config.click_through {
+        if self.effective_click_through() {
             return;
         }
 
@@ -889,6 +1001,10 @@ impl UsageMonitorApp {
         let mut ctx_copy = false;
         let mut ctx_settings = false;
         let mut ctx_hide = false;
+        let mut ctx_quit = false;
+        let can_hide = self.can_hide_to_tray();
+        let tray_ok = self.tray_available();
+        let click_through_active = self.effective_click_through();
 
         drag_resp.context_menu(|ui| {
             if ui.button("Force Refresh All (F5)").clicked() {
@@ -922,11 +1038,16 @@ impl UsageMonitorApp {
                 ui.close_menu();
             }
             if ui
-                .button(if self.config.click_through {
-                    "✓ Click-Through"
-                } else {
-                    "  Click-Through (tray to disable)"
-                })
+                .add_enabled(
+                    tray_ok,
+                    egui::Button::new(if click_through_active {
+                        "✓ Click-Through"
+                    } else if tray_ok {
+                        "  Click-Through (tray to disable)"
+                    } else {
+                        "  Click-Through (needs system tray)"
+                    }),
+                )
                 .clicked()
             {
                 ctx_toggle_ct = true;
@@ -964,8 +1085,19 @@ impl UsageMonitorApp {
                 ctx_settings = true;
                 ui.close_menu();
             }
-            if ui.button("Hide to System Tray").clicked() {
+            if ui
+                .button(if can_hide {
+                    "Hide to System Tray"
+                } else {
+                    "Minimize Window"
+                })
+                .clicked()
+            {
                 ctx_hide = true;
+                ui.close_menu();
+            }
+            if !can_hide && ui.button("Quit AI Usage Monitor").clicked() {
+                ctx_quit = true;
                 ui.close_menu();
             }
         });
@@ -1000,8 +1132,17 @@ impl UsageMonitorApp {
             self.apply_window_size_for_mode(ctx);
         }
         if ctx_hide {
-            self.is_visible = false;
-            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            if can_hide {
+                self.is_visible = false;
+                ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            } else {
+                ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+            }
+        }
+        if ctx_quit {
+            self.persist_config();
+            self.allow_exit = true;
+            ctx.send_viewport_cmd(ViewportCommand::Close);
         }
 
         let is_refreshing = read_dashboard_snapshot(&self.state).is_refreshing;
@@ -1010,7 +1151,7 @@ impl UsageMonitorApp {
         ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
             ui.horizontal_centered(|ui| {
                 // Live glowing status dot (pulses softly when refreshing)
-                let dot_color = if self.config.click_through || is_refreshing {
+                let dot_color = if click_through_active || is_refreshing {
                     Color32::from_rgb(56, 189, 248)
                 } else {
                     Color32::from_rgb(52, 211, 153)
@@ -1054,7 +1195,7 @@ impl UsageMonitorApp {
                         .color(palette.text_primary),
                 );
 
-                if self.config.click_through {
+                if click_through_active {
                     egui::Frame::NONE
                         .fill(Color32::from_rgba_unmultiplied(56, 189, 248, 40))
                         .corner_radius(CornerRadius::same(4))
@@ -1091,17 +1232,25 @@ impl UsageMonitorApp {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
 
-                    // Hide to tray
+                    // Hide to tray (or minimize when no system tray host is present)
                     if icons::header_icon_button(
                         ui,
                         icons::HeaderIcon::Minimize,
                         false,
-                        "Hide to system tray",
+                        if can_hide {
+                            "Hide to system tray"
+                        } else {
+                            "Minimize window"
+                        },
                     )
                     .clicked()
                     {
-                        self.is_visible = false;
-                        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+                        if can_hide {
+                            self.is_visible = false;
+                            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+                        } else {
+                            ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+                        }
                     }
 
                     // Settings toggle

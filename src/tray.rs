@@ -1,9 +1,13 @@
 use crate::poller::{PollerCommand, SharedRepaintHandle};
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(target_os = "windows")]
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::AtomicU32;
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use tokio::sync::mpsc::UnboundedSender;
+
+#[cfg(target_os = "windows")]
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
+#[cfg(target_os = "windows")]
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
 /// Actions emitted by the system tray icon, menu, global hotkey, or single-instance IPC.
@@ -43,6 +47,9 @@ pub struct TrayUpdate {
 /// immediately so the dynamic icon & tooltip update even while the overlay window is hidden.
 #[derive(Clone)]
 pub struct TrayUpdateSender {
+    #[cfg(target_os = "linux")]
+    tx: UnboundedSender<TrayUpdate>,
+    #[cfg(not(target_os = "linux"))]
     tx: mpsc::Sender<TrayUpdate>,
     #[cfg(target_os = "windows")]
     thread_id: Arc<AtomicU32>,
@@ -65,27 +72,15 @@ struct IconSignature {
     low_alert: bool,
 }
 
-struct CheckItems {
-    show_overlay: CheckMenuItem,
-    compact_hud: CheckMenuItem,
-    always_on_top: CheckMenuItem,
-    click_through: CheckMenuItem,
-}
-
-impl CheckItems {
-    fn apply(&self, state: TrayCheckState) {
-        self.show_overlay.set_checked(state.visible);
-        self.compact_hud.set_checked(state.compact);
-        self.always_on_top.set_checked(state.always_on_top);
-        self.click_through.set_checked(state.click_through);
-    }
-}
-
-/// Platform handle for syncing checkmarks and receiving tray/hotkey actions.
+/// Platform handle for syncing checkmarks, checking tray availability, and receiving actions.
 pub struct TrayController {
+    #[cfg(target_os = "linux")]
+    check_tx: UnboundedSender<TrayCheckState>,
+    #[cfg(not(target_os = "linux"))]
     check_tx: mpsc::Sender<TrayCheckState>,
     #[cfg(target_os = "windows")]
     thread_id: Arc<AtomicU32>,
+    available: Arc<AtomicBool>,
     last_check_state: TrayCheckState,
     pub action_rx: mpsc::Receiver<TrayAction>,
     pub action_tx: mpsc::Sender<TrayAction>,
@@ -93,6 +88,13 @@ pub struct TrayController {
 }
 
 impl TrayController {
+    /// Returns true if a desktop system tray host is currently active and showing our icon.
+    /// On Linux this updates dynamically as `org.kde.StatusNotifierWatcher` comes online/offline
+    /// (e.g. KDE Plasma, XFCE, Waybar, or GNOME with the AppIndicator extension).
+    pub fn is_available(&self) -> bool {
+        self.available.load(Ordering::Acquire)
+    }
+
     /// Synchronize native checkmarks (and Windows global hotkey registration) whenever state changes.
     /// No-ops immediately (0 OS calls) when unchanged.
     pub fn sync_check_states(&mut self, state: TrayCheckState) {
@@ -106,60 +108,6 @@ impl TrayController {
             win32_tray::wake_thread(self.thread_id.load(Ordering::Relaxed));
         }
     }
-}
-
-struct MenuIds {
-    show_overlay: MenuId,
-    compact_hud: MenuId,
-    always_on_top: MenuId,
-    click_through: MenuId,
-    copy_summary: MenuId,
-    force_refresh: MenuId,
-    settings: MenuId,
-    quit: MenuId,
-}
-
-fn build_menu(initial: TrayCheckState) -> (Menu, MenuIds, CheckItems) {
-    let menu = Menu::new();
-    let show_overlay = CheckMenuItem::new("Show Overlay", true, initial.visible, None);
-    let compact_hud = CheckMenuItem::new("Compact HUD", true, initial.compact, None);
-    let always_on_top = CheckMenuItem::new("Always on Top", true, initial.always_on_top, None);
-    let click_through = CheckMenuItem::new("Click-Through", true, initial.click_through, None);
-    let copy_summary = MenuItem::new("Copy Usage Summary", true, None);
-    let force_refresh = MenuItem::new("Force Refresh Now", true, None);
-    let settings = MenuItem::new("Settings & Accounts", true, None);
-    let quit = MenuItem::new("Quit AI Usage Monitor", true, None);
-
-    let ids = MenuIds {
-        show_overlay: show_overlay.id().clone(),
-        compact_hud: compact_hud.id().clone(),
-        always_on_top: always_on_top.id().clone(),
-        click_through: click_through.id().clone(),
-        copy_summary: copy_summary.id().clone(),
-        force_refresh: force_refresh.id().clone(),
-        settings: settings.id().clone(),
-        quit: quit.id().clone(),
-    };
-
-    let _ = menu.append(&show_overlay);
-    let _ = menu.append(&compact_hud);
-    let _ = menu.append(&always_on_top);
-    let _ = menu.append(&click_through);
-    let _ = menu.append(&PredefinedMenuItem::separator());
-    let _ = menu.append(&force_refresh);
-    let _ = menu.append(&copy_summary);
-    let _ = menu.append(&settings);
-    let _ = menu.append(&PredefinedMenuItem::separator());
-    let _ = menu.append(&quit);
-
-    let items = CheckItems {
-        show_overlay,
-        compact_hud,
-        always_on_top,
-        click_through,
-    };
-
-    (menu, ids, items)
 }
 
 static TRAY_POLLER_TX: OnceLock<Mutex<Option<UnboundedSender<PollerCommand>>>> = OnceLock::new();
@@ -176,9 +124,39 @@ pub fn attach_poller_sender(tx: UnboundedSender<PollerCommand>) {
 pub fn trigger_poller_refresh() {
     if let Some(slot) = TRAY_POLLER_TX.get()
         && let Ok(guard) = slot.lock()
-            && let Some(tx) = guard.as_ref() {
-                let _ = tx.send(PollerCommand::ForceRefresh);
-            }
+        && let Some(tx) = guard.as_ref()
+    {
+        let _ = tx.send(PollerCommand::ForceRefresh);
+    }
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+fn dispatch_tray_action(
+    act: TrayAction,
+    action_tx: &mpsc::Sender<TrayAction>,
+    repaint: &SharedRepaintHandle,
+) {
+    if act == TrayAction::ForceRefresh {
+        trigger_poller_refresh();
+    }
+
+    let _ = action_tx.send(act);
+
+    match act {
+        TrayAction::SetVisible(true) | TrayAction::OpenSettings => {
+            repaint.wake_and_show_window();
+        }
+        TrayAction::Quit => {
+            repaint.wake_for_shutdown();
+            std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(450));
+                std::process::exit(0);
+            });
+        }
+        _ => {
+            repaint.request_repaint();
+        }
+    }
 }
 
 /// Initialize the cross-platform system tray on a lightweight dedicated event thread so
@@ -189,11 +167,13 @@ pub fn init_tray(
     initial_checks: TrayCheckState,
 ) -> TrayController {
     let (action_tx, action_rx) = mpsc::channel::<TrayAction>();
-    let (check_tx, check_rx) = mpsc::channel::<TrayCheckState>();
-    let (update_tx, update_rx) = mpsc::channel::<TrayUpdate>();
 
     #[cfg(target_os = "windows")]
     {
+        let (check_tx, check_rx) = mpsc::channel::<TrayCheckState>();
+        let (update_tx, update_rx) = mpsc::channel::<TrayUpdate>();
+        let available = Arc::new(AtomicBool::new(true));
+        let available_clone = available.clone();
         let thread_id = Arc::new(AtomicU32::new(0));
         let tid_clone = thread_id.clone();
         let action_tx_clone = action_tx.clone();
@@ -206,7 +186,7 @@ pub fn init_tray(
                 let my_tid = win32_tray::current_thread_id();
                 tid_clone.store(my_tid, Ordering::Release);
 
-                let (menu, ids, check_items) = build_menu(initial_checks);
+                let (menu, ids, check_items) = win32_menu::build_menu(initial_checks);
                 let initial_sig = compute_icon_signature(&[None, None, None], false);
                 let tray_icon = match render_tray_icon_from_sig(initial_sig) {
                     Ok(icon) => TrayIconBuilder::new()
@@ -217,8 +197,13 @@ pub fn init_tray(
                         .ok(),
                     Err(_) => None,
                 };
+                available_clone.store(tray_icon.is_some(), Ordering::Release);
 
-                spawn_event_forwarders(ids, action_tx_clone.clone(), repaint_clone.clone());
+                win32_menu::spawn_event_forwarders(
+                    ids,
+                    action_tx_clone.clone(),
+                    repaint_clone.clone(),
+                );
 
                 let mut hotkey_registered = false;
                 if initial_checks.global_hotkey_enabled {
@@ -234,12 +219,11 @@ pub fn init_tray(
                     || {
                         // Ctrl+Alt+U pressed anywhere in Windows
                         let want_show = !repaint_clone.is_visible();
-                        let _ = action_tx_clone.send(TrayAction::SetVisible(want_show));
-                        if want_show {
-                            repaint_clone.wake_and_show_window();
-                        } else {
-                            repaint_clone.request_repaint();
-                        }
+                        dispatch_tray_action(
+                            TrayAction::SetVisible(want_show),
+                            &action_tx_clone,
+                            &repaint_clone,
+                        );
                     },
                     || {
                         // Drain checkmark & hotkey updates
@@ -269,10 +253,11 @@ pub fn init_tray(
                             }
                             let sig = compute_icon_signature(&upd.levels, upd.low_alert);
                             if last_sig != Some(sig)
-                                && let Ok(bitmap) = render_tray_icon_from_sig(sig) {
-                                    let _ = icon.set_icon(Some(bitmap));
-                                    last_sig = Some(sig);
-                                }
+                                && let Ok(bitmap) = render_tray_icon_from_sig(sig)
+                            {
+                                let _ = icon.set_icon(Some(bitmap));
+                                last_sig = Some(sig);
+                            }
                         }
                     },
                 );
@@ -290,6 +275,7 @@ pub fn init_tray(
         TrayController {
             check_tx,
             thread_id,
+            available,
             last_check_state: initial_checks,
             action_rx,
             action_tx,
@@ -299,73 +285,22 @@ pub fn init_tray(
 
     #[cfg(target_os = "linux")]
     {
-        let action_tx_clone = action_tx.clone();
-        let repaint_clone = repaint.clone();
-        let _ = std::thread::Builder::new()
-            .name("gtk-tray".to_string())
-            .spawn(move || {
-                if gtk::init().is_err() {
-                    tracing::warn!("Failed to initialize GTK for Linux system tray");
-                    return;
-                }
-                let (menu, ids, check_items) = build_menu(initial_checks);
-                let initial_sig = compute_icon_signature(&[None, None, None], false);
-                let icon = match render_tray_icon_from_sig(initial_sig) {
-                    Ok(i) => i,
-                    Err(_) => return,
-                };
-                let tray_icon = match TrayIconBuilder::new()
-                    .with_menu(Box::new(menu))
-                    .with_tooltip("AI Usage Monitor — Starting…")
-                    .with_icon(icon)
-                    .build()
-                {
-                    Ok(t) => t,
-                    Err(err) => {
-                        tracing::warn!("Failed to build Linux tray icon: {err}");
-                        return;
-                    }
-                };
+        let (check_tx, check_rx) = tokio::sync::mpsc::unbounded_channel::<TrayCheckState>();
+        let (update_tx, update_rx) = tokio::sync::mpsc::unbounded_channel::<TrayUpdate>();
+        let available = Arc::new(AtomicBool::new(false));
 
-                spawn_event_forwarders(ids, action_tx_clone, repaint_clone);
-
-                let mut last_tooltip = String::new();
-                let mut last_sig = Some(initial_sig);
-
-                gtk::glib::timeout_add_local(std::time::Duration::from_millis(250), move || {
-                    let mut latest_check: Option<TrayCheckState> = None;
-                    while let Ok(st) = check_rx.try_recv() {
-                        latest_check = Some(st);
-                    }
-                    if let Some(st) = latest_check {
-                        check_items.apply(st);
-                    }
-
-                    let mut latest: Option<TrayUpdate> = None;
-                    while let Ok(upd) = update_rx.try_recv() {
-                        latest = Some(upd);
-                    }
-                    if let Some(upd) = latest {
-                        if upd.tooltip != last_tooltip {
-                            let _ = tray_icon.set_tooltip(Some(&upd.tooltip));
-                            last_tooltip = upd.tooltip;
-                        }
-                        let sig = compute_icon_signature(&upd.levels, upd.low_alert);
-                        if last_sig != Some(sig) {
-                            if let Ok(bitmap) = render_tray_icon_from_sig(sig) {
-                                let _ = tray_icon.set_icon(Some(bitmap));
-                                last_sig = Some(sig);
-                            }
-                        }
-                    }
-                    gtk::glib::ControlFlow::Continue
-                });
-
-                gtk::main();
-            });
+        linux_tray::spawn(
+            initial_checks,
+            action_tx.clone(),
+            repaint,
+            available.clone(),
+            check_rx,
+            update_rx,
+        );
 
         TrayController {
             check_tx,
+            available,
             last_check_state: initial_checks,
             action_rx,
             action_tx,
@@ -375,14 +310,501 @@ pub fn init_tray(
 
     #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
-        let _ = (repaint, check_rx, update_rx);
+        let (check_tx, _check_rx) = mpsc::channel::<TrayCheckState>();
+        let (update_tx, _update_rx) = mpsc::channel::<TrayUpdate>();
+        let _ = repaint;
         TrayController {
             check_tx,
+            available: Arc::new(AtomicBool::new(false)),
             last_check_state: initial_checks,
             action_rx,
             action_tx,
             update_sender: TrayUpdateSender { tx: update_tx },
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux_tray {
+    use super::{
+        compute_icon_signature, dispatch_tray_action, render_rgba_from_sig, IconSignature,
+        TrayAction, TrayCheckState, TrayUpdate, ICON_H, ICON_W,
+    };
+    use crate::poller::SharedRepaintHandle;
+    use ksni::menu::{CheckmarkItem, MenuItem, StandardItem};
+    use ksni::TrayMethods;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Arc};
+    use tokio::sync::mpsc::UnboundedReceiver;
+
+    struct LinuxTray {
+        checks: TrayCheckState,
+        tooltip_title: String,
+        tooltip_body: String,
+        icon: ksni::Icon,
+        action_tx: mpsc::Sender<TrayAction>,
+        repaint: Arc<SharedRepaintHandle>,
+        available: Arc<AtomicBool>,
+        went_offline: Arc<AtomicBool>,
+    }
+
+    impl LinuxTray {
+        fn new(
+            initial_checks: TrayCheckState,
+            initial_sig: IconSignature,
+            action_tx: mpsc::Sender<TrayAction>,
+            repaint: Arc<SharedRepaintHandle>,
+            available: Arc<AtomicBool>,
+            went_offline: Arc<AtomicBool>,
+        ) -> Self {
+            Self {
+                checks: initial_checks,
+                tooltip_title: "AI Usage Monitor".to_string(),
+                tooltip_body: "Starting…".to_string(),
+                icon: render_ksni_icon_from_sig(initial_sig),
+                action_tx,
+                repaint,
+                available,
+                went_offline,
+            }
+        }
+
+        fn set_tooltip(&mut self, tooltip: &str) {
+            let mut lines = tooltip.lines();
+            self.tooltip_title = lines.next().unwrap_or("AI Usage Monitor").to_string();
+            self.tooltip_body = lines.collect::<Vec<_>>().join("\n");
+        }
+
+        fn toggle_visible(&self) {
+            let want_show = !self.repaint.is_visible();
+            dispatch_tray_action(
+                TrayAction::SetVisible(want_show),
+                &self.action_tx,
+                &self.repaint,
+            );
+        }
+    }
+
+    impl ksni::Tray for LinuxTray {
+        fn id(&self) -> String {
+            "ai-usage-monitor".to_string()
+        }
+
+        fn title(&self) -> String {
+            "AI Usage Monitor".to_string()
+        }
+
+        fn category(&self) -> ksni::Category {
+            ksni::Category::ApplicationStatus
+        }
+
+        fn status(&self) -> ksni::Status {
+            ksni::Status::Active
+        }
+
+        fn icon_pixmap(&self) -> Vec<ksni::Icon> {
+            vec![self.icon.clone()]
+        }
+
+        fn tool_tip(&self) -> ksni::ToolTip {
+            ksni::ToolTip {
+                icon_name: String::new(),
+                icon_pixmap: vec![self.icon.clone()],
+                title: self.tooltip_title.clone(),
+                description: self.tooltip_body.clone(),
+            }
+        }
+
+        fn activate(&mut self, _x: i32, _y: i32) {
+            self.toggle_visible();
+        }
+
+        fn secondary_activate(&mut self, _x: i32, _y: i32) {
+            self.toggle_visible();
+        }
+
+        fn menu(&self) -> Vec<MenuItem<Self>> {
+            vec![
+                CheckmarkItem {
+                    label: "Show Overlay".to_string(),
+                    checked: self.checks.visible,
+                    activate: Box::new(|this: &mut Self| {
+                        this.toggle_visible();
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+                CheckmarkItem {
+                    label: "Compact HUD".to_string(),
+                    checked: self.checks.compact,
+                    activate: Box::new(|this: &mut Self| {
+                        dispatch_tray_action(
+                            TrayAction::ToggleCompact,
+                            &this.action_tx,
+                            &this.repaint,
+                        );
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+                CheckmarkItem {
+                    label: "Always on Top".to_string(),
+                    checked: self.checks.always_on_top,
+                    activate: Box::new(|this: &mut Self| {
+                        dispatch_tray_action(
+                            TrayAction::ToggleAlwaysOnTop,
+                            &this.action_tx,
+                            &this.repaint,
+                        );
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+                CheckmarkItem {
+                    label: "Click-Through".to_string(),
+                    checked: self.checks.click_through,
+                    activate: Box::new(|this: &mut Self| {
+                        dispatch_tray_action(
+                            TrayAction::ToggleClickThrough,
+                            &this.action_tx,
+                            &this.repaint,
+                        );
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+                MenuItem::Separator,
+                StandardItem {
+                    label: "Force Refresh Now".to_string(),
+                    activate: Box::new(|this: &mut Self| {
+                        dispatch_tray_action(
+                            TrayAction::ForceRefresh,
+                            &this.action_tx,
+                            &this.repaint,
+                        );
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+                StandardItem {
+                    label: "Copy Usage Summary".to_string(),
+                    activate: Box::new(|this: &mut Self| {
+                        dispatch_tray_action(
+                            TrayAction::CopySummary,
+                            &this.action_tx,
+                            &this.repaint,
+                        );
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+                StandardItem {
+                    label: "Settings & Accounts".to_string(),
+                    activate: Box::new(|this: &mut Self| {
+                        dispatch_tray_action(
+                            TrayAction::OpenSettings,
+                            &this.action_tx,
+                            &this.repaint,
+                        );
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+                MenuItem::Separator,
+                StandardItem {
+                    label: "Quit AI Usage Monitor".to_string(),
+                    activate: Box::new(|this: &mut Self| {
+                        dispatch_tray_action(TrayAction::Quit, &this.action_tx, &this.repaint);
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+            ]
+        }
+
+        fn watcher_online(&self) {
+            tracing::info!("Linux system tray (StatusNotifierWatcher) connected");
+            self.available.store(true, Ordering::Release);
+            self.repaint.request_repaint();
+        }
+
+        fn watcher_offline(&self, reason: ksni::OfflineReason) -> bool {
+            tracing::info!("Linux system tray host not active ({reason:?}); waiting for one");
+            self.went_offline.store(true, Ordering::Release);
+            self.available.store(false, Ordering::Release);
+            self.repaint.request_repaint();
+            // Keep watching D-Bus in case a tray host starts later (e.g. GNOME AppIndicator
+            // extension enabled or desktop panel restarted).
+            true
+        }
+    }
+
+    pub fn render_ksni_icon_from_sig(sig: IconSignature) -> ksni::Icon {
+        let mut data = render_rgba_from_sig(sig);
+        rgba_to_argb_network_order(&mut data);
+        ksni::Icon {
+            width: ICON_W as i32,
+            height: ICON_H as i32,
+            data,
+        }
+    }
+
+    /// Convert RGBA8 pixel bytes `[R, G, B, A]` into big-endian ARGB32 `[A, R, G, B]`
+    /// as required by the freedesktop/KDE StatusNotifierItem `IconPixmap` specification.
+    pub fn rgba_to_argb_network_order(bytes: &mut [u8]) {
+        for px in bytes.chunks_exact_mut(4) {
+            px.rotate_right(1);
+        }
+    }
+
+    pub fn spawn(
+        initial_checks: TrayCheckState,
+        action_tx: mpsc::Sender<TrayAction>,
+        repaint: Arc<SharedRepaintHandle>,
+        available: Arc<AtomicBool>,
+        mut check_rx: UnboundedReceiver<TrayCheckState>,
+        mut update_rx: UnboundedReceiver<TrayUpdate>,
+    ) {
+        let _ = std::thread::Builder::new()
+            .name("linux-tray".to_string())
+            .stack_size(512 * 1024)
+            .spawn(move || {
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    tracing::warn!("Could not start async runtime for Linux system tray");
+                    return;
+                };
+
+                rt.block_on(async move {
+                    let initial_sig = compute_icon_signature(&[None, None, None], false);
+                    let went_offline = Arc::new(AtomicBool::new(false));
+                    let tray = LinuxTray::new(
+                        initial_checks,
+                        initial_sig,
+                        action_tx.clone(),
+                        repaint.clone(),
+                        available.clone(),
+                        went_offline.clone(),
+                    );
+
+                    // Try standard SNI registration first; fall back to disabling well-known bus
+                    // name ownership for sandboxed environments (e.g. Flatpak).
+                    let handle = match tray.assume_sni_available(true).spawn().await {
+                        Ok(h) => h,
+                        Err(first_err) => {
+                            went_offline.store(false, Ordering::Release);
+                            let retry_tray = LinuxTray::new(
+                                initial_checks,
+                                initial_sig,
+                                action_tx,
+                                repaint.clone(),
+                                available.clone(),
+                                went_offline.clone(),
+                            );
+                            match retry_tray
+                                .disable_dbus_name(true)
+                                .assume_sni_available(true)
+                                .spawn()
+                                .await
+                            {
+                                Ok(h) => h,
+                                Err(err) => {
+                                    tracing::info!(
+                                        "Linux system tray unavailable ({first_err}; retry: {err})"
+                                    );
+                                    available.store(false, Ordering::Release);
+                                    repaint.request_repaint();
+                                    return;
+                                }
+                            }
+                        }
+                    };
+
+                    if !went_offline.load(Ordering::Acquire) {
+                        tracing::info!("Linux system tray (StatusNotifierItem) active");
+                        available.store(true, Ordering::Release);
+                        repaint.request_repaint();
+                    }
+
+                    let mut last_tooltip = String::new();
+                    let mut last_sig = Some(initial_sig);
+
+                    // Zero-polling async event loop: blocks until a checkmark or usage update arrives.
+                    loop {
+                        tokio::select! {
+                            maybe_check = check_rx.recv() => {
+                                let Some(mut latest) = maybe_check else { break; };
+                                while let Ok(next) = check_rx.try_recv() {
+                                    latest = next;
+                                }
+                                let _ = handle.update(move |t| {
+                                    t.checks = latest;
+                                }).await;
+                            }
+                            maybe_upd = update_rx.recv() => {
+                                let Some(mut latest) = maybe_upd else { break; };
+                                while let Ok(next) = update_rx.try_recv() {
+                                    latest = next;
+                                }
+                                let sig = compute_icon_signature(&latest.levels, latest.low_alert);
+                                let tooltip_changed = latest.tooltip != last_tooltip;
+                                let icon_changed = last_sig != Some(sig);
+                                if !tooltip_changed && !icon_changed {
+                                    continue;
+                                }
+                                let next_tooltip = if tooltip_changed {
+                                    last_tooltip = latest.tooltip.clone();
+                                    Some(latest.tooltip)
+                                } else {
+                                    None
+                                };
+                                let next_icon = if icon_changed {
+                                    last_sig = Some(sig);
+                                    Some(render_ksni_icon_from_sig(sig))
+                                } else {
+                                    None
+                                };
+                                let _ = handle.update(move |t| {
+                                    if let Some(tip) = next_tooltip {
+                                        t.set_tooltip(&tip);
+                                    }
+                                    if let Some(icon) = next_icon {
+                                        t.icon = icon;
+                                    }
+                                }).await;
+                            }
+                        }
+                    }
+                });
+            });
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod win32_menu {
+    use super::{dispatch_tray_action, TrayAction, TrayCheckState};
+    use crate::poller::SharedRepaintHandle;
+    use std::sync::{mpsc, Arc};
+    use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
+    use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
+
+    pub struct CheckItems {
+        show_overlay: CheckMenuItem,
+        compact_hud: CheckMenuItem,
+        always_on_top: CheckMenuItem,
+        click_through: CheckMenuItem,
+    }
+
+    impl CheckItems {
+        pub fn apply(&self, state: TrayCheckState) {
+            self.show_overlay.set_checked(state.visible);
+            self.compact_hud.set_checked(state.compact);
+            self.always_on_top.set_checked(state.always_on_top);
+            self.click_through.set_checked(state.click_through);
+        }
+    }
+
+    pub struct MenuIds {
+        show_overlay: MenuId,
+        compact_hud: MenuId,
+        always_on_top: MenuId,
+        click_through: MenuId,
+        copy_summary: MenuId,
+        force_refresh: MenuId,
+        settings: MenuId,
+        quit: MenuId,
+    }
+
+    pub fn build_menu(initial: TrayCheckState) -> (Menu, MenuIds, CheckItems) {
+        let menu = Menu::new();
+        let show_overlay = CheckMenuItem::new("Show Overlay", true, initial.visible, None);
+        let compact_hud = CheckMenuItem::new("Compact HUD", true, initial.compact, None);
+        let always_on_top = CheckMenuItem::new("Always on Top", true, initial.always_on_top, None);
+        let click_through = CheckMenuItem::new("Click-Through", true, initial.click_through, None);
+        let copy_summary = MenuItem::new("Copy Usage Summary", true, None);
+        let force_refresh = MenuItem::new("Force Refresh Now", true, None);
+        let settings = MenuItem::new("Settings & Accounts", true, None);
+        let quit = MenuItem::new("Quit AI Usage Monitor", true, None);
+
+        let ids = MenuIds {
+            show_overlay: show_overlay.id().clone(),
+            compact_hud: compact_hud.id().clone(),
+            always_on_top: always_on_top.id().clone(),
+            click_through: click_through.id().clone(),
+            copy_summary: copy_summary.id().clone(),
+            force_refresh: force_refresh.id().clone(),
+            settings: settings.id().clone(),
+            quit: quit.id().clone(),
+        };
+
+        let _ = menu.append(&show_overlay);
+        let _ = menu.append(&compact_hud);
+        let _ = menu.append(&always_on_top);
+        let _ = menu.append(&click_through);
+        let _ = menu.append(&PredefinedMenuItem::separator());
+        let _ = menu.append(&force_refresh);
+        let _ = menu.append(&copy_summary);
+        let _ = menu.append(&settings);
+        let _ = menu.append(&PredefinedMenuItem::separator());
+        let _ = menu.append(&quit);
+
+        let items = CheckItems {
+            show_overlay,
+            compact_hud,
+            always_on_top,
+            click_through,
+        };
+
+        (menu, ids, items)
+    }
+
+    /// Register direct zero-thread event callbacks for tray menu & left-click events.
+    pub fn spawn_event_forwarders(
+        ids: MenuIds,
+        action_tx: mpsc::Sender<TrayAction>,
+        repaint: Arc<SharedRepaintHandle>,
+    ) {
+        let menu_tx = action_tx.clone();
+        let menu_repaint = repaint.clone();
+        MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+            let action = if event.id == ids.show_overlay {
+                Some(TrayAction::SetVisible(!menu_repaint.is_visible()))
+            } else if event.id == ids.compact_hud {
+                Some(TrayAction::ToggleCompact)
+            } else if event.id == ids.always_on_top {
+                Some(TrayAction::ToggleAlwaysOnTop)
+            } else if event.id == ids.click_through {
+                Some(TrayAction::ToggleClickThrough)
+            } else if event.id == ids.copy_summary {
+                Some(TrayAction::CopySummary)
+            } else if event.id == ids.force_refresh {
+                Some(TrayAction::ForceRefresh)
+            } else if event.id == ids.settings {
+                Some(TrayAction::OpenSettings)
+            } else if event.id == ids.quit {
+                Some(TrayAction::Quit)
+            } else {
+                None
+            };
+
+            if let Some(act) = action {
+                dispatch_tray_action(act, &menu_tx, &menu_repaint);
+            }
+        }));
+
+        TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                let want_show = !repaint.is_visible();
+                dispatch_tray_action(TrayAction::SetVisible(want_show), &action_tx, &repaint);
+            }
+        }));
     }
 }
 
@@ -479,78 +901,6 @@ mod win32_tray {
     }
 }
 
-/// Register direct zero-thread event callbacks for tray menu & left-click events.
-fn spawn_event_forwarders(
-    ids: MenuIds,
-    action_tx: mpsc::Sender<TrayAction>,
-    repaint: Arc<SharedRepaintHandle>,
-) {
-    let menu_tx = action_tx.clone();
-    let menu_repaint = repaint.clone();
-    MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
-        let action = if event.id == ids.show_overlay {
-            Some(TrayAction::SetVisible(!menu_repaint.is_visible()))
-        } else if event.id == ids.compact_hud {
-            Some(TrayAction::ToggleCompact)
-        } else if event.id == ids.always_on_top {
-            Some(TrayAction::ToggleAlwaysOnTop)
-        } else if event.id == ids.click_through {
-            Some(TrayAction::ToggleClickThrough)
-        } else if event.id == ids.copy_summary {
-            Some(TrayAction::CopySummary)
-        } else if event.id == ids.force_refresh {
-            Some(TrayAction::ForceRefresh)
-        } else if event.id == ids.settings {
-            Some(TrayAction::OpenSettings)
-        } else if event.id == ids.quit {
-            Some(TrayAction::Quit)
-        } else {
-            None
-        };
-
-        if let Some(act) = action {
-            if act == TrayAction::ForceRefresh {
-                trigger_poller_refresh();
-            }
-
-            let _ = menu_tx.send(act);
-
-            match act {
-                TrayAction::SetVisible(true) | TrayAction::OpenSettings => {
-                    menu_repaint.wake_and_show_window();
-                }
-                TrayAction::Quit => {
-                    menu_repaint.wake_for_shutdown();
-                    std::thread::spawn(|| {
-                        std::thread::sleep(std::time::Duration::from_millis(450));
-                        std::process::exit(0);
-                    });
-                }
-                _ => {
-                    menu_repaint.request_repaint();
-                }
-            }
-        }
-    }));
-
-    TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
-        if let TrayIconEvent::Click {
-            button: MouseButton::Left,
-            button_state: MouseButtonState::Up,
-            ..
-        } = event
-        {
-            let want_show = !repaint.is_visible();
-            let _ = action_tx.send(TrayAction::SetVisible(want_show));
-            if want_show {
-                repaint.wake_and_show_window();
-            } else {
-                repaint.request_repaint();
-            }
-        }
-    }));
-}
-
 const ICON_W: usize = 32;
 const ICON_H: usize = 32;
 const BAR_START: usize = 6;
@@ -639,9 +989,9 @@ fn compute_icon_signature(levels: &[Option<f64>; 3], low_alert: bool) -> IconSig
     }
 }
 
-/// Fast-path dynamic tray icon builder: clones the cached 4 KB base tile and only paints
+/// Fast-path dynamic tray icon rasterizer: clones the cached 4 KB base tile and only paints
 /// the active bar pixels (~10x faster than full SDF rasterization).
-fn render_tray_icon_from_sig(sig: IconSignature) -> Result<Icon, tray_icon::BadIcon> {
+fn render_rgba_from_sig(sig: IconSignature) -> Vec<u8> {
     let templates = base_templates();
     let mut rgba = if sig.low_alert {
         templates.alert.clone()
@@ -677,7 +1027,12 @@ fn render_tray_icon_from_sig(sig: IconSignature) -> Result<Icon, tray_icon::BadI
         }
     }
 
-    Icon::from_rgba(rgba, ICON_W as u32, ICON_H as u32)
+    rgba
+}
+
+#[cfg(target_os = "windows")]
+fn render_tray_icon_from_sig(sig: IconSignature) -> Result<Icon, tray_icon::BadIcon> {
+    Icon::from_rgba(render_rgba_from_sig(sig), ICON_W as u32, ICON_H as u32)
 }
 
 #[cfg(test)]
@@ -691,5 +1046,13 @@ mod tests {
         let s3 = compute_icon_signature(&[Some(60.0), Some(50.0), Some(10.0)], true);
         assert_eq!(s1, s2);
         assert_ne!(s1, s3);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rgba_converts_to_big_endian_argb() {
+        let mut px = [10u8, 20, 30, 255, 1, 2, 3, 0];
+        linux_tray::rgba_to_argb_network_order(&mut px);
+        assert_eq!(px, [255, 10, 20, 30, 0, 1, 2, 3]);
     }
 }

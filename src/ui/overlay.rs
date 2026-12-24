@@ -160,7 +160,7 @@ pub fn render(app: &mut UsageMonitorApp, _ctx: &egui::Context, ui: &mut egui::Ui
         // Bottom status & refresh footer (stack-formatted: zero heap String allocations per frame)
         ui.horizontal(|ui| {
             let mut status_buf = StackStr::<64>::new();
-            if app.config.click_through {
+            if app.effective_click_through() {
                 let _ = status_buf.write_str("Click-through active · tray to disable");
             } else {
                 match snapshot_state.last_refresh {

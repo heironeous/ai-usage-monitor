@@ -33,21 +33,15 @@ cargo run --release
 ```
 
 ### Linux
-Install GTK 3 development headers required to build `tray-icon` on Linux (at runtime, `libayatana-appindicator3` or `libappindicator-gtk3` is also needed for the system tray icon):
+No GTK or AppIndicator development headers are required — the Linux system tray agent uses pure-Rust D-Bus (`StatusNotifierItem`).
 
-**Debian / Ubuntu:**
 ```bash
-sudo apt install libgtk-3-dev pkg-config libayatana-appindicator3-1
 cargo run --release
 ```
 
-**Fedora:**
-```bash
-sudo dnf install gtk3-devel pkg-config libappindicator-gtk3
-cargo run --release
-```
-
-> **Linux Transparency Note:** Transparent frameless overlays work best on a composited X11 desktop or a Wayland compositor supporting layer/transparency hints.
+> **Linux Desktop Notes:**
+> - **System Tray:** Automatically activates whenever your desktop provides a `StatusNotifierWatcher` host (KDE Plasma, XFCE, Cinnamon, COSMIC, Waybar, Ubuntu GNOME, etc.). On **Fedora Workstation (GNOME)**, install and enable the AppIndicator extension (`sudo dnf install gnome-shell-extension-appindicator`) to show the tray icon in the top bar. When no system tray host is present, the app gracefully switches to minimize/exit behavior instead of hiding to a missing tray.
+> - **Always on Top (GNOME / Wayland):** Because Wayland's `xdg-shell` protocol does not allow clients to set Always-on-Top or window position, the app prefers X11/XWayland whenever `DISPLAY` is available and falls back automatically to native Wayland otherwise (override with `WINIT_UNIX_BACKEND=wayland`).
 
 ## Configuration
 
