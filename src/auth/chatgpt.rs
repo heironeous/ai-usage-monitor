@@ -68,18 +68,17 @@ pub fn discover_all_credentials() -> Vec<ChatGptCredentials> {
     let mut candidates = Vec::new();
 
     let stored = config::load_stored_credentials();
-    if let Some(record) = stored.chatgpt {
-        if !record.access_token.trim().is_empty() {
+    if let Some(record) = stored.chatgpt
+        && !record.access_token.trim().is_empty() {
             candidates.push(ChatGptCredentials {
                 record,
                 source: AuthSource::BrowserOAuth,
             });
         }
-    }
 
     for path in cli_credential_paths() {
-        if let Ok(raw) = fs::read_to_string(&path) {
-            if let Ok(parsed) = serde_json::from_str::<CodexAuthFile>(&raw) {
+        if let Ok(raw) = fs::read_to_string(&path)
+            && let Ok(parsed) = serde_json::from_str::<CodexAuthFile>(&raw) {
                 let (access_token, refresh_token, id_token, explicit_account_id) =
                     if let Some(tokens) = parsed.tokens {
                         (
@@ -125,7 +124,6 @@ pub fn discover_all_credentials() -> Vec<ChatGptCredentials> {
                     source: AuthSource::CliSession(path.display().to_string()),
                 });
             }
-        }
     }
 
     candidates.sort_by(|a, b| {
@@ -223,10 +221,12 @@ async fn wait_for_callback(listener: &TcpListener, expected_state: &str) -> Resu
     loop {
         let (mut stream, _) = listener.accept().await.context("accept callback socket")?;
         let mut buf = [0u8; 4096];
-        let n = stream.read(&mut buf).await.context("read HTTP callback")?;
-        if n == 0 {
-            continue;
-        }
+        // Browsers open speculative connections that never send a request; don't let one block
+        // (or fail) the real callback.
+        let n = match tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf)).await {
+            Ok(Ok(n)) if n > 0 => n,
+            _ => continue,
+        };
         let req_text = String::from_utf8_lossy(&buf[..n]);
         let first_line = req_text.lines().next().unwrap_or_default();
         let path = first_line.split_whitespace().nth(1).unwrap_or("/");
@@ -242,9 +242,10 @@ async fn wait_for_callback(listener: &TcpListener, expected_state: &str) -> Resu
         let params: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
 
         if let Some(err) = params.get("error") {
+            let err_html = err.replace('&', "&amp;").replace('<', "&lt;");
             let html = format!(
                 "<html><body style='font-family:sans-serif;padding:32px;background:#111;color:#eee'>\
-                 <h2>ChatGPT Sign-In Cancelled</h2><p>Error: {err}</p></body></html>"
+                 <h2>ChatGPT Sign-In Cancelled</h2><p>Error: {err_html}</p></body></html>"
             );
             let resp = format!(
                 "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -364,4 +365,27 @@ pub fn clear_stored_credentials() -> Result<()> {
     let mut stored = config::load_stored_credentials();
     stored.chatgpt = None;
     config::save_stored_credentials(&stored)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpStream;
+
+    #[tokio::test]
+    async fn callback_survives_idle_browser_preconnect() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _idle = TcpStream::connect(addr).await.unwrap();
+        let mut real = TcpStream::connect(addr).await.unwrap();
+        real.write_all(b"GET /auth/callback?code=abc&state=xyz HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
+
+        let code = tokio::time::timeout(Duration::from_secs(10), wait_for_callback(&listener, "xyz"))
+            .await
+            .expect("idle connection blocked the callback")
+            .unwrap();
+        assert_eq!(code, "abc");
+    }
 }

@@ -10,6 +10,16 @@ use crate::models::{
 use chrono::{Duration, Utc};
 use reqwest::Client;
 
+/// Truncate to at most `max` bytes without splitting a multi-byte character.
+/// (A plain `&s[..max]` panics mid-character, and release builds abort on panic.)
+fn truncate(s: &str, max: usize) -> &str {
+    let mut end = max.min(s.len());
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 /// Fetch a fresh snapshot for a single provider, honoring enabled flags and demo mode.
 pub async fn fetch_provider(
     client: &Client,
@@ -23,17 +33,7 @@ pub async fn fetch_provider(
     };
 
     if !enabled {
-        return ProviderSnapshot {
-            provider,
-            status: ProviderStatus::Disabled,
-            auth_source: None,
-            plan_name: None,
-            account_label: None,
-            buckets: Vec::new(),
-            credits: None,
-            last_updated: None,
-            last_error: None,
-        };
+        return ProviderSnapshot::with_status(provider, ProviderStatus::Disabled);
     }
 
     let snapshot = match provider {
@@ -212,4 +212,16 @@ pub fn demo_history() -> UsageHistory {
     );
 
     hist
+}
+
+#[cfg(test)]
+mod tests {
+    use super::truncate;
+
+    #[test]
+    fn truncate_never_splits_a_character() {
+        assert_eq!(truncate("héllo", 2), "h");
+        assert_eq!(truncate("héllo", 3), "hé");
+        assert_eq!(truncate("ok", 10), "ok");
+    }
 }

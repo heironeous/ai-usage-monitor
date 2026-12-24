@@ -2,8 +2,8 @@ use crate::auth::{antigravity as agy_auth, chatgpt as chatgpt_auth, claude as cl
 use crate::config::{self, AppConfig};
 use crate::instance;
 use crate::models::{
-    mutate_dashboard_state, read_dashboard_snapshot, DashboardState, ProviderId, ProviderStatus,
-    SharedDashboardState,
+    mutate_dashboard_state, read_dashboard_snapshot, DashboardState, ProviderId, ProviderSnapshot,
+    ProviderStatus, SharedDashboardState,
 };
 use crate::notify::{self, AlertTracker};
 use crate::providers;
@@ -11,10 +11,13 @@ use crate::tray::{TrayAction, TrayUpdate, TrayUpdateSender};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use reqwest::Client;
 use std::net::TcpListener;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+#[cfg(target_os = "windows")]
+use std::sync::atomic::AtomicIsize;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 
 /// Commands sent from the UI or System Tray to the background Tokio worker.
 #[derive(Debug)]
@@ -53,6 +56,7 @@ mod win32_wake {
     unsafe extern "system" {
         pub fn ShowWindow(hwnd: isize, n_cmd_show: i32) -> i32;
         pub fn SetForegroundWindow(hwnd: isize) -> i32;
+        pub fn MonitorFromWindow(hwnd: isize, flags: u32) -> isize;
         pub fn InvalidateRect(hwnd: isize, rect: *const core::ffi::c_void, erase: i32) -> i32;
     }
 }
@@ -85,6 +89,14 @@ impl SharedRepaintHandle {
         self.hwnd.store(hwnd, Ordering::Relaxed);
     }
 
+    /// True when the window touches no monitor (e.g. its saved position was on an unplugged one).
+    #[cfg(target_os = "windows")]
+    pub fn is_off_screen(&self) -> bool {
+        const MONITOR_DEFAULTTONULL: u32 = 0;
+        let h = self.hwnd.load(Ordering::Relaxed);
+        h != 0 && unsafe { win32_wake::MonitorFromWindow(h, MONITOR_DEFAULTTONULL) == 0 }
+    }
+
     pub fn set_visible(&self, visible: bool) {
         self.visible.store(visible, Ordering::Relaxed);
     }
@@ -94,11 +106,10 @@ impl SharedRepaintHandle {
     }
 
     pub fn request_repaint(&self) {
-        if let Ok(guard) = self.ctx.lock() {
-            if let Some(ctx) = guard.as_ref() {
+        if let Ok(guard) = self.ctx.lock()
+            && let Some(ctx) = guard.as_ref() {
                 ctx.request_repaint();
             }
-        }
     }
 
     /// Force the OS window visible & painted immediately (needed on Windows because hidden
@@ -115,13 +126,12 @@ impl SharedRepaintHandle {
                 }
             }
         }
-        if let Ok(guard) = self.ctx.lock() {
-            if let Some(ctx) = guard.as_ref() {
+        if let Ok(guard) = self.ctx.lock()
+            && let Some(ctx) = guard.as_ref() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 ctx.request_repaint();
             }
-        }
     }
 
     /// Wake a hidden window without stealing focus so `App::update()` can process `Quit`.
@@ -149,7 +159,7 @@ pub fn spawn_background_runtime(
     state: SharedDashboardState,
     repaint: Arc<SharedRepaintHandle>,
     tray_update_tx: TrayUpdateSender,
-    instance_listener: TcpListener,
+    instance_listener: Option<TcpListener>,
     tray_action_tx: std::sync::mpsc::Sender<TrayAction>,
 ) -> (
     mpsc::UnboundedSender<PollerCommand>,
@@ -199,35 +209,30 @@ pub fn spawn_background_runtime(
 
             rt.block_on(async move {
                 // Run the single-instance TCP wakeup listener on the same thread (0 extra OS threads).
-                let wakeup_repaint = repaint.clone();
-                tokio::spawn(async move {
-                    instance::run_wakeup_listener(
-                        instance_listener,
+                if let Some(listener) = instance_listener {
+                    tokio::spawn(instance::run_wakeup_listener(
+                        listener,
                         tray_action_tx,
-                        wakeup_repaint,
-                    )
-                    .await;
-                });
+                        repaint.clone(),
+                    ));
+                }
 
+                let refresher = Refresher {
+                    client: http_client,
+                    state: state.clone(),
+                    repaint: repaint.clone(),
+                    tray_update_tx: tray_update_tx.clone(),
+                };
                 let mut config = initial_config;
                 let mut interval_secs = config.refresh_interval_secs.clamp(10, 86_400);
                 let mut alert_tracker = initial_tracker;
 
         // Perform initial fetch immediately on startup.
-        let mut claude_backoff_until: Option<tokio::time::Instant> = None;
-        run_refresh(
-            &http_client,
-            &config,
-            &state,
-            &repaint,
-            &tray_update_tx,
-            &mut claude_backoff_until,
-            &mut alert_tracker,
-            true,
-        )
-        .await;
+        let mut claude_backoff_until: Option<Instant> = None;
+        refresher.refresh_all(&config, &mut claude_backoff_until, &mut alert_tracker, true).await;
 
         let mut last_poll_wall: DateTime<Utc> = Utc::now();
+        let mut last_forced = Instant::now();
         let mut heartbeat = tokio::time::interval(Duration::from_secs(5));
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -239,37 +244,17 @@ pub fn spawn_background_runtime(
                     // triggers an immediate refresh rather than waiting on a paused monotonic timer.
                     let elapsed = now_wall.signed_duration_since(last_poll_wall).num_seconds();
                     if elapsed >= interval_secs as i64 {
-                        run_refresh(
-                            &http_client,
-                            &config,
-                            &state,
-                            &repaint,
-                            &tray_update_tx,
-                            &mut claude_backoff_until,
-                            &mut alert_tracker,
-                            false,
-                        )
-                        .await;
+                        refresher.refresh_all(&config, &mut claude_backoff_until, &mut alert_tracker, false).await;
                         last_poll_wall = Utc::now();
                     } else if let Some(reset_pid) = find_just_reset_provider(&state, now_wall) {
                         // A bucket's reset timestamp just elapsed — refresh that provider promptly
                         // instead of sitting on "Resetting…" until the next scheduled cycle.
                         if reset_pid != ProviderId::Claude
                             || claude_backoff_until
-                                .map(|u| tokio::time::Instant::now() >= u)
+                                .map(|u| Instant::now() >= u)
                                 .unwrap_or(true)
                         {
-                            run_single_refresh(
-                                &http_client,
-                                &config,
-                                reset_pid,
-                                &state,
-                                &repaint,
-                                &tray_update_tx,
-                                &mut claude_backoff_until,
-                                Some(&mut alert_tracker),
-                            )
-                            .await;
+                            refresher.refresh_one(&config, reset_pid, &mut claude_backoff_until, Some(&mut alert_tracker)).await;
                         }
                     }
                 }
@@ -278,36 +263,21 @@ pub fn spawn_background_runtime(
                         break;
                     };
                     match cmd {
+                        // Requests that queued up during a forced refresh (e.g. holding F5) are
+                        // already satisfied; replaying each one only invites HTTP 429s.
+                        PollerCommand::ForceRefresh
+                            if last_forced.elapsed() < Duration::from_secs(2) => {}
                         PollerCommand::ForceRefresh => {
                             claude_backoff_until = None;
-                            run_refresh(
-                                &http_client,
-                                &config,
-                                &state,
-                                &repaint,
-                                &tray_update_tx,
-                                &mut claude_backoff_until,
-                                &mut alert_tracker,
-                                true,
-                            )
-                            .await;
+                            refresher.refresh_all(&config, &mut claude_backoff_until, &mut alert_tracker, true).await;
                             last_poll_wall = Utc::now();
+                            last_forced = Instant::now();
                         }
                         PollerCommand::RefreshProvider(provider) => {
                             if provider == ProviderId::Claude {
                                 claude_backoff_until = None;
                             }
-                            run_single_refresh(
-                                &http_client,
-                                &config,
-                                provider,
-                                &state,
-                                &repaint,
-                                &tray_update_tx,
-                                &mut claude_backoff_until,
-                                Some(&mut alert_tracker),
-                            )
-                            .await;
+                            refresher.refresh_one(&config, provider, &mut claude_backoff_until, Some(&mut alert_tracker)).await;
                         }
                         PollerCommand::UpdateConfig(new_cfg) => {
                             let refresh_needed =
@@ -321,17 +291,7 @@ pub fn spawn_background_runtime(
                             interval_secs = config.refresh_interval_secs.clamp(10, 86_400);
 
                             if refresh_needed {
-                                run_refresh(
-                                    &http_client,
-                                    &config,
-                                    &state,
-                                    &repaint,
-                                    &tray_update_tx,
-                                    &mut claude_backoff_until,
-                                    &mut alert_tracker,
-                                    false,
-                                )
-                                .await;
+                                refresher.refresh_all(&config, &mut claude_backoff_until, &mut alert_tracker, false).await;
                                 last_poll_wall = Utc::now();
                             } else {
                                 let snap = read_dashboard_snapshot(&state);
@@ -344,127 +304,49 @@ pub fn spawn_background_runtime(
                             repaint.request_repaint();
                         }
                         PollerCommand::StartAntigravityLogin => {
+                            let _ = feedback_tx.send(AuthFeedback::Info(
+                                ProviderId::Antigravity,
+                                "Opening browser for Google Antigravity sign-in (`agy login`)…".to_string(),
+                            ));
+                            repaint.request_repaint();
                             let custom_bin = config.providers.agy_binary_path.clone();
-                            let fb = feedback_tx.clone();
-                            let rep = repaint.clone();
-                            let state_c = state.clone();
-                            let cfg_c = config.clone();
-                            let client_c = http_client.clone();
-                            let tray_c = tray_update_tx.clone();
-                            tokio::spawn(async move {
-                                let _ = fb.send(AuthFeedback::Info(
-                                    ProviderId::Antigravity,
-                                    "Opening browser for Google Antigravity sign-in (`agy login`)…".to_string(),
-                                ));
-                                rep.request_repaint();
-                                match agy_auth::launch_browser_login(custom_bin.as_deref()).await {
-                                    Ok(()) => {
-                                        let _ = fb.send(AuthFeedback::Success(
-                                            ProviderId::Antigravity,
-                                            "Antigravity signed in! Refreshing limits…".to_string(),
-                                        ));
-                                        let mut unused = None;
-                                        run_single_refresh(
-                                            &client_c,
-                                            &cfg_c,
-                                            ProviderId::Antigravity,
-                                            &state_c,
-                                            &rep,
-                                            &tray_c,
-                                            &mut unused,
-                                            None,
-                                        )
-                                        .await;
-                                    }
-                                    Err(err) => {
-                                        let _ = fb.send(AuthFeedback::Error(
-                                            ProviderId::Antigravity,
-                                            err.to_string(),
-                                        ));
-                                        rep.request_repaint();
-                                    }
-                                }
-                            });
+                            refresher.spawn_login(
+                                &config,
+                                &feedback_tx,
+                                ProviderId::Antigravity,
+                                "Antigravity signed in! Refreshing limits…",
+                                async move { agy_auth::launch_browser_login(custom_bin.as_deref()).await },
+                            );
                         }
                         PollerCommand::StartChatGptOAuth => {
-                            let fb = feedback_tx.clone();
-                            let rep = repaint.clone();
-                            let state_c = state.clone();
-                            let cfg_c = config.clone();
-                            let client_c = http_client.clone();
-                            let tray_c = tray_update_tx.clone();
-                            tokio::spawn(async move {
-                                let _ = fb.send(AuthFeedback::Info(
-                                    ProviderId::ChatGpt,
-                                    "Browser opened — complete ChatGPT sign-in (listening on localhost:1455)…".to_string(),
-                                ));
-                                rep.request_repaint();
-                                match chatgpt_auth::run_browser_oauth(&client_c).await {
-                                    Ok(_) => {
-                                        let _ = fb.send(AuthFeedback::Success(
-                                            ProviderId::ChatGpt,
-                                            "ChatGPT connected! Refreshing limits…".to_string(),
-                                        ));
-                                        let mut unused = None;
-                                        run_single_refresh(
-                                            &client_c,
-                                            &cfg_c,
-                                            ProviderId::ChatGpt,
-                                            &state_c,
-                                            &rep,
-                                            &tray_c,
-                                            &mut unused,
-                                            None,
-                                        )
-                                        .await;
-                                    }
-                                    Err(err) => {
-                                        let _ = fb.send(AuthFeedback::Error(
-                                            ProviderId::ChatGpt,
-                                            err.to_string(),
-                                        ));
-                                        rep.request_repaint();
-                                    }
-                                }
-                            });
+                            let _ = feedback_tx.send(AuthFeedback::Info(
+                                ProviderId::ChatGpt,
+                                "Browser opened — complete ChatGPT sign-in (listening on localhost:1455)…".to_string(),
+                            ));
+                            repaint.request_repaint();
+                            let client = refresher.client.clone();
+                            refresher.spawn_login(
+                                &config,
+                                &feedback_tx,
+                                ProviderId::ChatGpt,
+                                "ChatGPT connected! Refreshing limits…",
+                                async move { chatgpt_auth::run_browser_oauth(&client).await.map(drop) },
+                            );
                         }
                         PollerCommand::CompleteClaudeOAuth { pending, code } => {
-                            let fb = feedback_tx.clone();
-                            let rep = repaint.clone();
-                            let state_c = state.clone();
-                            let cfg_c = config.clone();
-                            let client_c = http_client.clone();
-                            let tray_c = tray_update_tx.clone();
                             claude_backoff_until = None;
-                            tokio::spawn(async move {
-                                match claude_auth::complete_browser_oauth(&client_c, &pending, &code).await {
-                                    Ok(_) => {
-                                        let _ = fb.send(AuthFeedback::Success(
-                                            ProviderId::Claude,
-                                            "Claude connected! Refreshing limits…".to_string(),
-                                        ));
-                                        let mut unused = None;
-                                        run_single_refresh(
-                                            &client_c,
-                                            &cfg_c,
-                                            ProviderId::Claude,
-                                            &state_c,
-                                            &rep,
-                                            &tray_c,
-                                            &mut unused,
-                                            None,
-                                        )
-                                        .await;
-                                    }
-                                    Err(err) => {
-                                        let _ = fb.send(AuthFeedback::Error(
-                                            ProviderId::Claude,
-                                            err.to_string(),
-                                        ));
-                                        rep.request_repaint();
-                                    }
-                                }
-                            });
+                            let client = refresher.client.clone();
+                            refresher.spawn_login(
+                                &config,
+                                &feedback_tx,
+                                ProviderId::Claude,
+                                "Claude connected! Refreshing limits…",
+                                async move {
+                                    claude_auth::complete_browser_oauth(&client, &pending, &code)
+                                        .await
+                                        .map(drop)
+                                },
+                            );
                         }
                         PollerCommand::SaveManualToken { provider, token, account_id } => {
                             let res = match provider {
@@ -485,17 +367,7 @@ pub fn spawn_background_runtime(
                                         provider,
                                         format!("{} token saved. Refreshing…", provider.display_name()),
                                     ));
-                                    run_single_refresh(
-                                        &http_client,
-                                        &config,
-                                        provider,
-                                        &state,
-                                        &repaint,
-                                        &tray_update_tx,
-                                        &mut claude_backoff_until,
-                                        Some(&mut alert_tracker),
-                                    )
-                                    .await;
+                                    refresher.refresh_one(&config, provider, &mut claude_backoff_until, Some(&mut alert_tracker)).await;
                                 }
                                 Err(err) => {
                                     let _ = feedback_tx.send(AuthFeedback::Error(provider, err.to_string()));
@@ -512,17 +384,7 @@ pub fn spawn_background_runtime(
                                 ProviderId::ChatGpt => chatgpt_auth::clear_stored_credentials(),
                                 ProviderId::Antigravity => Ok(()),
                             };
-                            run_single_refresh(
-                                &http_client,
-                                &config,
-                                provider,
-                                &state,
-                                &repaint,
-                                &tray_update_tx,
-                                &mut claude_backoff_until,
-                                Some(&mut alert_tracker),
-                            )
-                            .await;
+                            refresher.refresh_one(&config, provider, &mut claude_backoff_until, Some(&mut alert_tracker)).await;
                         }
                     }
                 }
@@ -534,118 +396,150 @@ pub fn spawn_background_runtime(
     (cmd_tx, feedback_rx)
 }
 
-async fn run_single_refresh(
-    client: &Client,
-    config: &AppConfig,
-    provider: ProviderId,
-    state: &SharedDashboardState,
-    repaint: &Arc<SharedRepaintHandle>,
-    tray_update_tx: &TrayUpdateSender,
-    claude_backoff_until: &mut Option<tokio::time::Instant>,
-    alert_tracker: Option<&mut AlertTracker>,
-) {
-    mutate_dashboard_state(state, |guard| {
-        guard.is_refreshing = true;
-    });
-    repaint.request_repaint();
-
-    let incoming = providers::fetch_provider(client, provider, config).await;
-    if provider == ProviderId::Claude {
-        if let ProviderStatus::Error(msg) = &incoming.status {
-            if msg.contains("429") {
-                *claude_backoff_until = Some(tokio::time::Instant::now() + Duration::from_secs(300));
-            }
-        } else {
-            *claude_backoff_until = None;
-        }
-    }
-
-    let now = Utc::now();
-    let (tray_update, hist_dirty) = mutate_dashboard_state(state, |guard| {
-        let dirty = apply_provider_update(guard, incoming, now);
-        guard.is_refreshing = false;
-        guard.last_refresh = Some(now);
-        (build_tray_update(guard, config), dirty)
-    });
-
-    // Zero-copy Arc clone for alert evaluation and background disk persistence.
-    let snap = read_dashboard_snapshot(state);
-    if let Some(tracker) = alert_tracker {
-        for ev in tracker.evaluate(&snap.providers, config, now) {
-            notify::send_desktop_notification(ev);
-        }
-    }
-    persist_in_background(snap, hist_dirty);
-    tray_update_tx.send(tray_update);
-    repaint.request_repaint();
+/// Everything needed to fetch usage and publish the result to the UI, tray, and disk.
+#[derive(Clone)]
+struct Refresher {
+    client: Client,
+    state: SharedDashboardState,
+    repaint: Arc<SharedRepaintHandle>,
+    tray_update_tx: TrayUpdateSender,
 }
 
-async fn run_refresh(
-    client: &Client,
-    config: &AppConfig,
-    state: &SharedDashboardState,
-    repaint: &Arc<SharedRepaintHandle>,
-    tray_update_tx: &TrayUpdateSender,
-    claude_backoff_until: &mut Option<tokio::time::Instant>,
-    alert_tracker: &mut AlertTracker,
-    force: bool,
-) {
-    mutate_dashboard_state(state, |guard| {
-        guard.is_refreshing = true;
-    });
-    repaint.request_repaint();
-
-    let skip_claude = !force
-        && claude_backoff_until
-            .map(|until| tokio::time::Instant::now() < until)
-            .unwrap_or(false);
-
-    let (agy_snap, claude_opt, chatgpt_snap) = tokio::join!(
-        providers::fetch_provider(client, ProviderId::Antigravity, config),
-        async {
-            if skip_claude {
-                None
-            } else {
-                Some(providers::fetch_provider(client, ProviderId::Claude, config).await)
-            }
-        },
-        providers::fetch_provider(client, ProviderId::ChatGpt, config),
-    );
-
-    if let Some(ref c_snap) = claude_opt {
-        if let ProviderStatus::Error(msg) = &c_snap.status {
-            if msg.contains("429") {
-                *claude_backoff_until = Some(tokio::time::Instant::now() + Duration::from_secs(300));
-            }
-        } else {
-            *claude_backoff_until = None;
-        }
+impl Refresher {
+    /// Refresh a single provider. `alert_tracker` is `None` when run from a detached login task,
+    /// which has no access to the poll loop's tracker.
+    async fn refresh_one(
+        &self,
+        config: &AppConfig,
+        provider: ProviderId,
+        claude_backoff_until: &mut Option<Instant>,
+        alert_tracker: Option<&mut AlertTracker>,
+    ) {
+        self.mark_refreshing();
+        let incoming = providers::fetch_provider(&self.client, provider, config).await;
+        update_claude_backoff(&incoming, claude_backoff_until);
+        self.publish(config, vec![incoming], None, alert_tracker);
     }
 
-    let interval_secs = config.refresh_interval_secs.clamp(10, 86_400) as i64;
-    let now = Utc::now();
+    /// Refresh every provider concurrently. Unless `force`d, Claude is skipped while backing off.
+    async fn refresh_all(
+        &self,
+        config: &AppConfig,
+        claude_backoff_until: &mut Option<Instant>,
+        alert_tracker: &mut AlertTracker,
+        force: bool,
+    ) {
+        self.mark_refreshing();
+        let skip_claude = !force && claude_backoff_until.is_some_and(|until| Instant::now() < until);
 
-    let (tray_update, hist_dirty) = mutate_dashboard_state(state, |guard| {
-        let mut dirty = apply_provider_update(guard, agy_snap, now);
-        if let Some(c) = claude_opt {
-            dirty |= apply_provider_update(guard, c, now);
+        let fetch = |provider| providers::fetch_provider(&self.client, provider, config);
+        let (antigravity, claude, chatgpt) = tokio::join!(
+            fetch(ProviderId::Antigravity),
+            async {
+                if skip_claude {
+                    None
+                } else {
+                    Some(fetch(ProviderId::Claude).await)
+                }
+            },
+            fetch(ProviderId::ChatGpt),
+        );
+        if let Some(snap) = &claude {
+            update_claude_backoff(snap, claude_backoff_until);
         }
-        dirty |= apply_provider_update(guard, chatgpt_snap, now);
-        guard.is_refreshing = false;
-        guard.last_refresh = Some(now);
-        guard.next_refresh_at = Some(now + ChronoDuration::seconds(interval_secs));
-        (build_tray_update(guard, config), dirty)
-    });
 
-    // Zero-copy Arc clone for alert evaluation and background disk persistence.
-    let snap = read_dashboard_snapshot(state);
-    for ev in alert_tracker.evaluate(&snap.providers, config, now) {
-        notify::send_desktop_notification(ev);
+        let incoming = [Some(antigravity), claude, Some(chatgpt)]
+            .into_iter()
+            .flatten()
+            .collect();
+        let interval_secs = config.refresh_interval_secs.clamp(10, 86_400) as i64;
+        self.publish(
+            config,
+            incoming,
+            Some(ChronoDuration::seconds(interval_secs)),
+            Some(alert_tracker),
+        );
     }
-    persist_in_background(snap, hist_dirty);
 
-    tray_update_tx.send(tray_update);
-    repaint.request_repaint();
+    /// Run a sign-in flow without blocking the poll loop, then report back and refresh.
+    fn spawn_login(
+        &self,
+        config: &AppConfig,
+        feedback_tx: &std::sync::mpsc::Sender<AuthFeedback>,
+        provider: ProviderId,
+        success_msg: &'static str,
+        login: impl Future<Output = anyhow::Result<()>> + Send + 'static,
+    ) {
+        let this = self.clone();
+        let config = config.clone();
+        let feedback_tx = feedback_tx.clone();
+        tokio::spawn(async move {
+            match login.await {
+                Ok(()) => {
+                    let _ = feedback_tx.send(AuthFeedback::Success(provider, success_msg.to_string()));
+                    this.refresh_one(&config, provider, &mut None, None).await;
+                }
+                Err(err) => {
+                    let _ = feedback_tx.send(AuthFeedback::Error(provider, err.to_string()));
+                    this.repaint.request_repaint();
+                }
+            }
+        });
+    }
+
+    fn mark_refreshing(&self) {
+        mutate_dashboard_state(&self.state, |guard| guard.is_refreshing = true);
+        self.repaint.request_repaint();
+    }
+
+    /// Merge fetched snapshots into shared state, then alert, persist, and redraw.
+    /// `next_refresh_in` reschedules the countdown after a full refresh.
+    fn publish(
+        &self,
+        config: &AppConfig,
+        incoming: Vec<ProviderSnapshot>,
+        next_refresh_in: Option<ChronoDuration>,
+        alert_tracker: Option<&mut AlertTracker>,
+    ) {
+        let now = Utc::now();
+        let (tray_update, hist_dirty) = mutate_dashboard_state(&self.state, |guard| {
+            let mut dirty = false;
+            for snap in incoming {
+                dirty |= apply_provider_update(guard, snap, now);
+            }
+            guard.is_refreshing = false;
+            guard.last_refresh = Some(now);
+            if let Some(delay) = next_refresh_in {
+                guard.next_refresh_at = Some(now + delay);
+            }
+            (build_tray_update(guard, config), dirty)
+        });
+
+        // Zero-copy Arc clone for alert evaluation and background disk persistence.
+        let snap = read_dashboard_snapshot(&self.state);
+        if let Some(tracker) = alert_tracker {
+            for ev in tracker.evaluate(&snap.providers, config, now) {
+                notify::send_desktop_notification(ev);
+            }
+        }
+        persist_in_background(snap, hist_dirty);
+        self.tray_update_tx.send(tray_update);
+        self.repaint.request_repaint();
+    }
+}
+
+/// Pause scheduled Claude polling for 5 minutes after an HTTP 429; any non-error clears the pause.
+fn update_claude_backoff(snap: &ProviderSnapshot, backoff_until: &mut Option<Instant>) {
+    if snap.provider != ProviderId::Claude {
+        return;
+    }
+    match &snap.status {
+        ProviderStatus::Error(msg) if msg.contains("429") => {
+            *backoff_until = Some(Instant::now() + Duration::from_secs(300));
+        }
+        ProviderStatus::Error(_) => {}
+        _ => *backoff_until = None,
+    }
 }
 
 /// Detect if any connected provider has an active bucket whose reset timestamp just passed
@@ -663,11 +557,10 @@ fn find_just_reset_provider(state: &SharedDashboardState, now: DateTime<Utc>) ->
             if b.window_inactive {
                 continue;
             }
-            if let Some(reset_at) = b.resets_at {
-                if now.signed_duration_since(reset_at).num_seconds() >= 3 && last_upd < reset_at {
+            if let Some(reset_at) = b.resets_at
+                && now.signed_duration_since(reset_at).num_seconds() >= 3 && last_upd < reset_at {
                     return Some(p.provider);
                 }
-            }
         }
     }
     None
@@ -685,11 +578,11 @@ fn persist_in_background(snapshot: Arc<DashboardState>, save_history: bool) {
 
 fn apply_provider_update(
     guard: &mut DashboardState,
-    incoming: crate::models::ProviderSnapshot,
+    incoming: ProviderSnapshot,
     now: DateTime<Utc>,
 ) -> bool {
     let mut hist_dirty = false;
-    if matches!(incoming.status, ProviderStatus::Connected) {
+    if matches!(incoming.status, ProviderStatus::Connected) && !incoming.is_demo() {
         hist_dirty = guard.history.record_snapshot(&incoming, now);
     }
     let existing = guard.get_mut(incoming.provider);
@@ -719,11 +612,10 @@ fn build_tray_update(state: &DashboardState, config: &AppConfig) -> TrayUpdate {
         }
         let min_rem = p.min_remaining_percent();
         levels[slot] = min_rem;
-        if let Some(rem) = min_rem {
-            if rem <= threshold {
+        if let Some(rem) = min_rem
+            && rem <= threshold {
                 low_alert = true;
             }
-        }
 
         let summary = if !p.buckets.is_empty() {
             let bucket_parts: Vec<String> = p
@@ -760,5 +652,38 @@ fn build_tray_update(state: &DashboardState, config: &AppConfig) -> TrayUpdate {
         tooltip,
         levels,
         low_alert,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn claude_backoff_starts_on_429_and_clears_on_success() {
+        let snap = |p, status| ProviderSnapshot::with_status(p, status);
+        let rate_limited = || ProviderStatus::Error("HTTP 429".to_string());
+        let mut backoff = None;
+
+        update_claude_backoff(&snap(ProviderId::ChatGpt, rate_limited()), &mut backoff);
+        assert!(backoff.is_none());
+        update_claude_backoff(&snap(ProviderId::Claude, rate_limited()), &mut backoff);
+        assert!(backoff.is_some());
+        let offline = ProviderStatus::Error("offline".to_string());
+        update_claude_backoff(&snap(ProviderId::Claude, offline), &mut backoff);
+        assert!(backoff.is_some());
+        update_claude_backoff(&snap(ProviderId::Claude, ProviderStatus::Connected), &mut backoff);
+        assert!(backoff.is_none());
+    }
+
+    #[test]
+    fn demo_snapshots_stay_out_of_history() {
+        let mut state = DashboardState::new();
+        let mut snap = providers::demo_snapshot(ProviderId::Claude);
+        assert!(!apply_provider_update(&mut state, snap.clone(), Utc::now()));
+        assert!(state.history.by_provider.is_empty());
+
+        snap.auth_source = None;
+        assert!(apply_provider_update(&mut state, snap, Utc::now()));
     }
 }

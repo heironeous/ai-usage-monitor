@@ -174,13 +174,11 @@ pub fn attach_poller_sender(tx: UnboundedSender<PollerCommand>) {
 
 /// Trigger a ForceRefresh directly on the background poller (used by tray menu & `--refresh` IPC).
 pub fn trigger_poller_refresh() {
-    if let Some(slot) = TRAY_POLLER_TX.get() {
-        if let Ok(guard) = slot.lock() {
-            if let Some(tx) = guard.as_ref() {
+    if let Some(slot) = TRAY_POLLER_TX.get()
+        && let Ok(guard) = slot.lock()
+            && let Some(tx) = guard.as_ref() {
                 let _ = tx.send(PollerCommand::ForceRefresh);
             }
-        }
-    }
 }
 
 /// Initialize the cross-platform system tray on a lightweight dedicated event thread so
@@ -270,12 +268,11 @@ pub fn init_tray(
                                 last_tooltip = upd.tooltip;
                             }
                             let sig = compute_icon_signature(&upd.levels, upd.low_alert);
-                            if last_sig != Some(sig) {
-                                if let Ok(bitmap) = render_tray_icon_from_sig(sig) {
+                            if last_sig != Some(sig)
+                                && let Ok(bitmap) = render_tray_icon_from_sig(sig) {
                                     let _ = icon.set_icon(Some(bitmap));
                                     last_sig = Some(sig);
                                 }
-                            }
                         }
                     },
                 );

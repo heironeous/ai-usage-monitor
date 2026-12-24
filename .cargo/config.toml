@@ -1,0 +1,3 @@
+[target.x86_64-pc-windows-msvc]
+# Statically link the MSVC CRT so the release .exe does not require VCRUNTIME140.dll
+rustflags = ["-C", "target-feature=+crt-static"]

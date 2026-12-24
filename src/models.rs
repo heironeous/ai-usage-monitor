@@ -366,10 +366,11 @@ pub struct ProviderSnapshot {
 }
 
 impl ProviderSnapshot {
-    pub fn initial(provider: ProviderId) -> Self {
+    /// Snapshot carrying only a status, with no usage data.
+    pub fn with_status(provider: ProviderId, status: ProviderStatus) -> Self {
         Self {
             provider,
-            status: ProviderStatus::Refreshing,
+            status,
             auth_source: None,
             plan_name: None,
             account_label: None,
@@ -378,6 +379,37 @@ impl ProviderSnapshot {
             last_updated: None,
             last_error: None,
         }
+    }
+
+    pub fn initial(provider: ProviderId) -> Self {
+        Self::with_status(provider, ProviderStatus::Refreshing)
+    }
+
+    pub fn auth_required(provider: ProviderId, msg: impl Into<String>) -> Self {
+        Self::with_status(provider, ProviderStatus::AuthRequired(msg.into()))
+    }
+
+    /// The provider rejected credentials that were found in `source`.
+    pub fn auth_rejected(provider: ProviderId, source: AuthSource, msg: String) -> Self {
+        Self {
+            auth_source: Some(source),
+            last_error: Some(msg.clone()),
+            ..Self::auth_required(provider, msg)
+        }
+    }
+
+    /// A temporary failure; any previously known usage stays visible.
+    pub fn error(provider: ProviderId, source: Option<AuthSource>, msg: String) -> Self {
+        Self {
+            auth_source: source,
+            last_error: Some(msg.clone()),
+            ..Self::with_status(provider, ProviderStatus::Error(msg))
+        }
+    }
+
+    /// Sample data from Demo Mode, which must never reach history, cache, or alerts.
+    pub fn is_demo(&self) -> bool {
+        self.auth_source == Some(AuthSource::Demo)
     }
 
     /// Lowest remaining percentage across all active buckets (for health indicator & tray summary).

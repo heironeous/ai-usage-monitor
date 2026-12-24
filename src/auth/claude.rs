@@ -79,19 +79,18 @@ pub fn discover_all_credentials() -> Vec<ClaudeCredentials> {
 
     // 1. App-stored OAuth token (from browser login, manual token, or previous refresh)
     let stored = config::load_stored_credentials();
-    if let Some(record) = stored.claude {
-        if !record.access_token.trim().is_empty() {
+    if let Some(record) = stored.claude
+        && !record.access_token.trim().is_empty() {
             candidates.push(ClaudeCredentials {
                 record,
                 source: AuthSource::BrowserOAuth,
             });
         }
-    }
 
     // 2. Local Claude Code CLI credentials
     for path in cli_credential_paths() {
-        if let Ok(raw) = fs::read_to_string(&path) {
-            if let Ok(parsed) = serde_json::from_str::<ClaudeCliFile>(&raw) {
+        if let Ok(raw) = fs::read_to_string(&path)
+            && let Ok(parsed) = serde_json::from_str::<ClaudeCliFile>(&raw) {
                 let record = if let Some(oauth) = parsed.claude_ai_oauth {
                     if oauth.access_token.trim().is_empty() {
                         None
@@ -133,7 +132,6 @@ pub fn discover_all_credentials() -> Vec<ClaudeCredentials> {
                     }
                 }
             }
-        }
     }
 
     // Sort: non-expired tokens first, then higher expires_at_ms, then BrowserOAuth over stale CLI.
@@ -197,6 +195,11 @@ pub async fn complete_browser_oauth(
         Some((c, s)) => (c.trim(), s.trim()),
         None => (trimmed, pending.pkce.state.as_str()),
     };
+    if state != pending.pkce.state {
+        return Err(anyhow!(
+            "That code belongs to a different sign-in attempt. Please start sign-in again."
+        ));
+    }
 
     let body = serde_json::json!({
         "grant_type": "authorization_code",

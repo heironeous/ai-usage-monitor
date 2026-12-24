@@ -57,12 +57,11 @@ fn parse_cli_args() -> CliArgs {
 }
 
 fn main() -> eframe::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
+    let max_level = std::env::var("RUST_LOG")
+        .ok()
+        .and_then(|v| v.trim().parse::<tracing::metadata::LevelFilter>().ok())
+        .unwrap_or(tracing::metadata::LevelFilter::INFO);
+    tracing_subscriber::fmt().with_max_level(max_level).init();
 
     let cli = parse_cli_args();
     let is_preview = cli.demo || cli.screenshot.is_some();
@@ -81,6 +80,7 @@ fn main() -> eframe::Result<()> {
     } else {
         match instance::acquire_or_notify(ipc_cmd) {
             InstanceLock::Primary(listener) => Some(listener),
+            InstanceLock::Unavailable => None,
             InstanceLock::SecondaryNotified => {
                 tracing::info!("Forwarded {ipc_cmd:?} to running AI Usage Monitor instance");
                 return Ok(());
@@ -89,12 +89,13 @@ fn main() -> eframe::Result<()> {
     };
 
     let mut cfg = if is_preview {
-        let mut c = config::AppConfig::default();
-        c.demo_mode = true;
-        c.overlay_opacity = 0.92;
-        c.window_size = [380.0, 808.0];
-        c.compact_size = [312.0, 330.0];
-        c
+        config::AppConfig {
+            demo_mode: true,
+            overlay_opacity: 0.92,
+            window_size: [380.0, 808.0],
+            compact_size: [312.0, 330.0],
+            ..Default::default()
+        }
     } else {
         config::load_config()
     };
@@ -138,7 +139,7 @@ fn main() -> eframe::Result<()> {
             shared_state.clone(),
             repaint_handle.clone(),
             tray_controller.update_sender.clone(),
-            instance_listener.expect("primary lock present"),
+            instance_listener,
             tray_controller.action_tx.clone(),
         );
         tray::attach_poller_sender(tx.clone());
@@ -171,11 +172,10 @@ fn main() -> eframe::Result<()> {
             WindowLevel::Normal
         });
 
-    if !is_preview {
-        if let Some([x, y]) = cfg.window_pos {
+    if !is_preview
+        && let Some([x, y]) = cfg.window_pos {
             viewport = viewport.with_position([x, y]);
         }
-    }
 
     let native_options = eframe::NativeOptions {
         viewport,
