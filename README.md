@@ -33,17 +33,17 @@ cargo run --release
 ```
 
 ### Linux
-Install GTK / AppIndicator development headers required by `tray-icon` on Linux:
+Install GTK 3 development headers required to build `tray-icon` on Linux (at runtime, `libayatana-appindicator3` or `libappindicator-gtk3` is also needed for the system tray icon):
 
 **Debian / Ubuntu:**
 ```bash
-sudo apt install libgtk-3-dev libayatana-appindicator3-dev pkg-config
+sudo apt install libgtk-3-dev pkg-config libayatana-appindicator3-1
 cargo run --release
 ```
 
 **Fedora:**
 ```bash
-sudo dnf install gtk3-devel libappindicator-gtk3-devel pkg-config
+sudo dnf install gtk3-devel pkg-config libappindicator-gtk3
 cargo run --release
 ```
 

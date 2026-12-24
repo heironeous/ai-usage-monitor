@@ -4,7 +4,6 @@ pub mod claude;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use rand::RngCore;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -20,9 +19,8 @@ impl PkcePair {
     pub fn generate() -> Self {
         let mut verifier_bytes = [0u8; 32];
         let mut state_bytes = [0u8; 24];
-        let mut rng = rand::rng();
-        rng.fill_bytes(&mut verifier_bytes);
-        rng.fill_bytes(&mut state_bytes);
+        getrandom::fill(&mut verifier_bytes).expect("OS CSPRNG unavailable");
+        getrandom::fill(&mut state_bytes).expect("OS CSPRNG unavailable");
 
         let verifier = URL_SAFE_NO_PAD.encode(verifier_bytes);
         let state = URL_SAFE_NO_PAD.encode(state_bytes);

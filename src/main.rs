@@ -57,12 +57,11 @@ fn parse_cli_args() -> CliArgs {
 }
 
 fn main() -> eframe::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
+    let max_level = std::env::var("RUST_LOG")
+        .ok()
+        .and_then(|v| v.trim().parse::<tracing::metadata::LevelFilter>().ok())
+        .unwrap_or(tracing::metadata::LevelFilter::INFO);
+    tracing_subscriber::fmt().with_max_level(max_level).init();
 
     let cli = parse_cli_args();
     let is_preview = cli.demo || cli.screenshot.is_some();
