@@ -93,7 +93,6 @@ jobs:
           sudo apt-get install -y -qq --no-install-recommends \
             libgtk-3-dev \
             libayatana-appindicator3-dev \
-            libxdo-dev \
             pkg-config \
             mold
 
@@ -174,7 +173,6 @@ jobs:
           sudo apt-get install -y -qq --no-install-recommends \
             libgtk-3-dev \
             libayatana-appindicator3-dev \
-            libxdo-dev \
             pkg-config \
             mold
 
@@ -203,7 +201,13 @@ jobs:
           tool: cargo-deb,cargo-generate-rpm
 
       - name: Build Linux release binary
-        run: cargo build --release --locked
+        run: |
+          set -euo pipefail
+          cargo build --release --locked
+          if readelf -d target/release/ai-usage-monitor | grep -q 'libxdo'; then
+            echo "Error: release binary unexpectedly links against libxdo" >&2
+            exit 1
+          fi
 
       - name: Build .deb and .rpm packages in parallel
         run: |

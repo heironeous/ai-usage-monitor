@@ -37,7 +37,7 @@ Install GTK / AppIndicator development headers required by `tray-icon` on Linux:
 
 **Debian / Ubuntu:**
 ```bash
-sudo apt install libgtk-3-dev libayatana-appindicator3-dev libxdo-dev pkg-config
+sudo apt install libgtk-3-dev libayatana-appindicator3-dev pkg-config
 cargo run --release
 ```
 
