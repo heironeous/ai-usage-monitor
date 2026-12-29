@@ -71,6 +71,10 @@ pub struct AppConfig {
     pub show_sparklines: bool,
     /// Show a subtle "Best headroom" provider recommendation pill in the footer.
     pub show_best_headroom: bool,
+    /// Poll public provider status pages and display incident badges in the HUD.
+    pub show_provider_status: bool,
+    /// Read local CLI session logs (Claude Code, Codex, Antigravity) for tokens, cache %, context %, and active agents.
+    pub show_local_telemetry: bool,
     /// Smoothly brighten overlay opacity while hovered for effortless reading.
     pub hover_brighten: bool,
     /// Enable the system-wide Ctrl+Alt+U hotkey (Windows) to toggle the overlay.
@@ -91,6 +95,8 @@ pub struct ProvidersConfig {
     pub chatgpt_enabled: bool,
     /// Optional custom path to the `agy` CLI binary (if not on PATH).
     pub agy_binary_path: Option<String>,
+    /// Include Antigravity's shared 3rd-party / partner model quota pool in the HUD.
+    pub include_agy_partner_pool: bool,
 }
 
 impl Default for ProvidersConfig {
@@ -100,6 +106,7 @@ impl Default for ProvidersConfig {
             claude_enabled: true,
             chatgpt_enabled: true,
             agy_binary_path: None,
+            include_agy_partner_pool: false,
         }
     }
 }
@@ -122,6 +129,8 @@ impl Default for AppConfig {
             notify_on_reset: true,
             show_sparklines: true,
             show_best_headroom: true,
+            show_provider_status: true,
+            show_local_telemetry: true,
             hover_brighten: true,
             global_hotkey_enabled: true,
             theme: OverlayTheme::Obsidian,
@@ -148,8 +157,11 @@ pub struct OAuthTokenRecord {
     pub expires_at_ms: Option<i64>,
     /// Optional account/organization ID (used by ChatGPT `ChatGPT-Account-Id` header).
     pub account_id: Option<String>,
-    /// Optional user email/label extracted from token.
+    /// Optional user email/label extracted from token or profile.
     pub account_label: Option<String>,
+    /// Optional human-readable subscription tier (e.g. "Max 5x", "Pro").
+    #[serde(default)]
+    pub plan_label: Option<String>,
 }
 
 impl OAuthTokenRecord {

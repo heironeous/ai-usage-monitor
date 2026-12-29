@@ -1,6 +1,7 @@
 use crate::auth::chatgpt as chatgpt_auth;
 use crate::models::{
-    AuthSource, CreditsInfo, ProviderId, ProviderSnapshot, ProviderStatus, UsageBucket, WindowKind,
+    AuthSource, CreditsInfo, ProviderId, ProviderSnapshot, ProviderStatus, ResetCreditsInfo,
+    UsageBucket, WindowKind,
 };
 use crate::providers::truncate;
 use chrono::{DateTime, Duration, Utc};
@@ -18,12 +19,26 @@ struct ChatGptUsageResponse {
     additional_rate_limits: Option<Vec<AdditionalRateLimit>>,
     code_review_rate_limit: Option<CodeReviewRateLimit>,
     credits: Option<ChatGptCredits>,
+    rate_limit_reset_credits: Option<ChatGptResetCredits>,
 }
 
 #[derive(Debug, Deserialize)]
 struct RateLimitObject {
+    allowed: Option<bool>,
+    limit_reached: Option<bool>,
     primary_window: Option<WindowObject>,
     secondary_window: Option<WindowObject>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatGptResetCredits {
+    available_count: Option<u32>,
+    credits: Option<Vec<ChatGptResetCreditItem>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatGptResetCreditItem {
+    expires_at: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -174,8 +189,12 @@ pub fn parse_chatgpt_usage_json(
 
     let now = Utc::now();
     let mut buckets = Vec::new();
+    let mut is_throttled = false;
 
     if let Some(rl) = data.rate_limit {
+        if rl.allowed == Some(false) || rl.limit_reached == Some(true) {
+            is_throttled = true;
+        }
         if let Some(primary) = rl.primary_window {
             let kind = primary
                 .limit_window_seconds
@@ -268,6 +287,8 @@ pub fn parse_chatgpt_usage_json(
             Some(CreditsInfo {
                 label: "Credits".to_string(),
                 detail: "Unlimited".to_string(),
+                used_percent: None,
+                is_overage: false,
             })
         } else if c.has_credits == Some(true) {
             let bal = match c.balance {
@@ -278,10 +299,29 @@ pub fn parse_chatgpt_usage_json(
             Some(CreditsInfo {
                 label: "Credits".to_string(),
                 detail: bal,
+                used_percent: None,
+                is_overage: false,
             })
         } else {
             None
         }
+    });
+
+    let reset_credits = data.rate_limit_reset_credits.and_then(|rc| {
+        let items = rc.credits.unwrap_or_default();
+        let count = rc.available_count.unwrap_or(items.len() as u32);
+        if count == 0 {
+            return None;
+        }
+        let next_expires_at = items
+            .iter()
+            .filter_map(|item| item.expires_at.as_ref().and_then(parse_flexible_timestamp))
+            .filter(|dt| *dt > now)
+            .min();
+        Some(ResetCreditsInfo {
+            available_count: count,
+            next_expires_at,
+        })
     });
 
     Ok(ProviderSnapshot {
@@ -292,9 +332,23 @@ pub fn parse_chatgpt_usage_json(
         account_label,
         buckets,
         credits,
+        is_throttled,
+        reset_credits,
+        poll_latency_ms: None,
+        backoff_until: None,
         last_updated: Some(now),
         last_error: None,
     })
+}
+
+fn parse_flexible_timestamp(val: &serde_json::Value) -> Option<DateTime<Utc>> {
+    match val {
+        serde_json::Value::String(s) => DateTime::parse_from_rfc3339(s)
+            .ok()
+            .map(|dt| dt.with_timezone(&Utc)),
+        serde_json::Value::Number(n) => n.as_i64().and_then(|ts| DateTime::from_timestamp(ts, 0)),
+        _ => None,
+    }
 }
 
 fn window_to_bucket(
@@ -368,6 +422,34 @@ mod tests {
         assert_eq!(snap.buckets[1].window, WindowKind::Weekly);
         assert!((snap.buckets[1].remaining_percent - 78.0).abs() < 0.01);
         assert!(snap.credits.is_some());
+        assert!(!snap.is_throttled);
+        assert!(snap.reset_credits.is_none());
+    }
+
+    #[test]
+    fn parses_throttled_state_and_banked_reset_credits() {
+        let future = (Utc::now() + Duration::hours(48)).to_rfc3339();
+        let sample = format!(
+            r#"{{
+              "plan_type": "pro",
+              "rate_limit": {{
+                "allowed": false,
+                "limit_reached": true,
+                "primary_window": {{ "used_percent": 100.0, "limit_window_seconds": 18000 }}
+              }},
+              "rate_limit_reset_credits": {{
+                "available_count": 2,
+                "credits": [
+                  {{ "id": "cr_1", "expires_at": "{future}" }}
+                ]
+              }}
+            }}"#
+        );
+        let snap = parse_chatgpt_usage_json(&sample, AuthSource::BrowserOAuth, None).unwrap();
+        assert!(snap.is_throttled);
+        let rc = snap.reset_credits.expect("should parse reset credits");
+        assert_eq!(rc.available_count, 2);
+        assert!(rc.next_expires_at.is_some());
     }
 
     #[test]

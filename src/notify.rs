@@ -225,6 +225,10 @@ mod tests {
                 Some(now + Duration::minutes(90)),
             )],
             credits: None,
+            is_throttled: false,
+            reset_credits: None,
+            poll_latency_ms: None,
+            backoff_until: None,
             last_updated: Some(now),
             last_error: None,
         }

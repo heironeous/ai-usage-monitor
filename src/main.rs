@@ -9,6 +9,8 @@ mod models;
 mod notify;
 mod poller;
 mod providers;
+mod status;
+mod telemetry;
 mod tray;
 mod ui;
 
@@ -92,8 +94,8 @@ fn main() -> eframe::Result<()> {
         config::AppConfig {
             demo_mode: true,
             overlay_opacity: 0.92,
-            window_size: [380.0, 808.0],
-            compact_size: [312.0, 330.0],
+            window_size: [396.0, 945.0],
+            compact_size: [316.0, 330.0],
             ..Default::default()
         }
     } else {
@@ -126,6 +128,8 @@ fn main() -> eframe::Result<()> {
                 *guard.get_mut(pid) = providers::demo_snapshot(pid);
             }
             guard.history = providers::demo_history();
+            guard.health = status::demo_health(now);
+            guard.telemetry = telemetry::demo_telemetry();
             guard.is_refreshing = false;
             guard.last_refresh = Some(now - ChronoDuration::seconds(14));
             guard.next_refresh_at = Some(now + ChronoDuration::seconds(46));

@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "packaging/rpm-builder"]
+default-members = ["."]
+
 [package]
 name = "ai-usage-monitor"
 version = "0.1.0"

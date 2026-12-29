@@ -100,12 +100,16 @@ fn resolve_agy_binary_uncached(custom_path: Option<&str>) -> Option<PathBuf> {
 
 /// Build a `tokio::process::Command` for `agy` that avoids flashing console windows on Windows.
 pub fn agy_command(binary: &PathBuf) -> Command {
-    let mut cmd = Command::new(binary);
     #[cfg(target_os = "windows")]
     {
+        let mut cmd = Command::new(binary);
         cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd
     }
-    cmd
+    #[cfg(not(target_os = "windows"))]
+    {
+        Command::new(binary)
+    }
 }
 
 /// Launch `agy login` which opens the system browser to Google Antigravity's OAuth sign-in page.

@@ -120,6 +120,7 @@ pub fn discover_all_credentials() -> Vec<ChatGptCredentials> {
                         expires_at_ms: None,
                         account_id,
                         account_label: jwt_email,
+                        plan_label: None,
                     },
                     source: AuthSource::CliSession(path.display().to_string()),
                 });
@@ -209,6 +210,7 @@ pub async fn run_browser_oauth(client: &Client) -> Result<OAuthTokenRecord> {
         expires_at_ms,
         account_id,
         account_label: email,
+        plan_label: None,
     };
 
     let mut stored = config::load_stored_credentials();
@@ -328,6 +330,7 @@ pub async fn refresh_access_token(
         expires_at_ms,
         account_id: jwt_acct.or_else(|| current.account_id.clone()),
         account_label: jwt_email.or_else(|| current.account_label.clone()),
+        plan_label: current.plan_label.clone(),
     };
 
     let mut stored = config::load_stored_credentials();
@@ -356,6 +359,7 @@ pub fn save_manual_token(token: &str, account_id: Option<&str>) -> Result<()> {
         expires_at_ms: None,
         account_id: resolved_acct,
         account_label: jwt_email,
+        plan_label: None,
     });
     config::save_stored_credentials(&stored)
 }

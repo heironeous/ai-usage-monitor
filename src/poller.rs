@@ -7,6 +7,8 @@ use crate::models::{
 };
 use crate::notify::{self, AlertTracker};
 use crate::providers;
+use crate::status;
+use crate::telemetry;
 use crate::tray::{TrayAction, TrayUpdate, TrayUpdateSender};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use reqwest::Client;
@@ -229,9 +231,17 @@ pub fn spawn_background_runtime(
 
         // Perform initial fetch immediately on startup.
         let mut claude_backoff_until: Option<Instant> = None;
+        if config.show_provider_status {
+            refresher.spawn_status_refresh();
+        }
+        if config.show_local_telemetry {
+            refresher.spawn_telemetry_refresh(config.providers.agy_binary_path.clone());
+        }
         refresher.refresh_all(&config, &mut claude_backoff_until, &mut alert_tracker, true).await;
 
         let mut last_poll_wall: DateTime<Utc> = Utc::now();
+        let mut last_status_poll_wall: DateTime<Utc> = Utc::now();
+        let mut last_telemetry_poll_wall: DateTime<Utc> = Utc::now();
         let mut last_forced = Instant::now();
         let mut heartbeat = tokio::time::interval(Duration::from_secs(5));
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -240,6 +250,18 @@ pub fn spawn_background_runtime(
             tokio::select! {
                 _ = heartbeat.tick() => {
                     let now_wall = Utc::now();
+                    if config.show_provider_status
+                        && now_wall.signed_duration_since(last_status_poll_wall).num_seconds() >= 180
+                    {
+                        refresher.spawn_status_refresh();
+                        last_status_poll_wall = now_wall;
+                    }
+                    if config.show_local_telemetry
+                        && now_wall.signed_duration_since(last_telemetry_poll_wall).num_seconds() >= 20
+                    {
+                        refresher.spawn_telemetry_refresh(config.providers.agy_binary_path.clone());
+                        last_telemetry_poll_wall = now_wall;
+                    }
                     // Check wall-clock elapsed time so waking from OS sleep/hibernation
                     // triggers an immediate refresh rather than waiting on a paused monotonic timer.
                     let elapsed = now_wall.signed_duration_since(last_poll_wall).num_seconds();
@@ -269,6 +291,14 @@ pub fn spawn_background_runtime(
                             if last_forced.elapsed() < Duration::from_secs(2) => {}
                         PollerCommand::ForceRefresh => {
                             claude_backoff_until = None;
+                            if config.show_provider_status {
+                                refresher.spawn_status_refresh();
+                                last_status_poll_wall = Utc::now();
+                            }
+                            if config.show_local_telemetry {
+                                refresher.spawn_telemetry_refresh(config.providers.agy_binary_path.clone());
+                                last_telemetry_poll_wall = Utc::now();
+                            }
                             refresher.refresh_all(&config, &mut claude_backoff_until, &mut alert_tracker, true).await;
                             last_poll_wall = Utc::now();
                             last_forced = Instant::now();
@@ -285,10 +315,35 @@ pub fn spawn_background_runtime(
                                 || new_cfg.providers.antigravity_enabled != config.providers.antigravity_enabled
                                 || new_cfg.providers.claude_enabled != config.providers.claude_enabled
                                 || new_cfg.providers.chatgpt_enabled != config.providers.chatgpt_enabled
-                                || new_cfg.providers.agy_binary_path != config.providers.agy_binary_path;
+                                || new_cfg.providers.agy_binary_path != config.providers.agy_binary_path
+                                || new_cfg.providers.include_agy_partner_pool != config.providers.include_agy_partner_pool;
+
+                            let status_toggled = new_cfg.show_provider_status != config.show_provider_status;
+                            let telemetry_toggled = new_cfg.show_local_telemetry != config.show_local_telemetry;
 
                             config = new_cfg;
                             interval_secs = config.refresh_interval_secs.clamp(10, 86_400);
+
+                            if status_toggled {
+                                if config.show_provider_status {
+                                    refresher.spawn_status_refresh();
+                                    last_status_poll_wall = Utc::now();
+                                } else {
+                                    mutate_dashboard_state(&state, |guard| {
+                                        guard.health = [None, None, None];
+                                    });
+                                }
+                            }
+                            if telemetry_toggled {
+                                if config.show_local_telemetry {
+                                    refresher.spawn_telemetry_refresh(config.providers.agy_binary_path.clone());
+                                    last_telemetry_poll_wall = Utc::now();
+                                } else {
+                                    mutate_dashboard_state(&state, |guard| {
+                                        guard.telemetry = Default::default();
+                                    });
+                                }
+                            }
 
                             if refresh_needed {
                                 refresher.refresh_all(&config, &mut claude_backoff_until, &mut alert_tracker, false).await;
@@ -416,8 +471,8 @@ impl Refresher {
         alert_tracker: Option<&mut AlertTracker>,
     ) {
         self.mark_refreshing();
-        let incoming = providers::fetch_provider(&self.client, provider, config).await;
-        update_claude_backoff(&incoming, claude_backoff_until);
+        let mut incoming = providers::fetch_provider(&self.client, provider, config).await;
+        update_claude_backoff(&mut incoming, claude_backoff_until);
         self.publish(config, vec![incoming], None, alert_tracker);
     }
 
@@ -433,7 +488,7 @@ impl Refresher {
         let skip_claude = !force && claude_backoff_until.is_some_and(|until| Instant::now() < until);
 
         let fetch = |provider| providers::fetch_provider(&self.client, provider, config);
-        let (antigravity, claude, chatgpt) = tokio::join!(
+        let (antigravity, mut claude, chatgpt) = tokio::join!(
             fetch(ProviderId::Antigravity),
             async {
                 if skip_claude {
@@ -444,7 +499,7 @@ impl Refresher {
             },
             fetch(ProviderId::ChatGpt),
         );
-        if let Some(snap) = &claude {
+        if let Some(snap) = claude.as_mut() {
             update_claude_backoff(snap, claude_backoff_until);
         }
 
@@ -459,6 +514,44 @@ impl Refresher {
             Some(ChronoDuration::seconds(interval_secs)),
             Some(alert_tracker),
         );
+    }
+
+    /// Fetch public provider status pages asynchronously without delaying usage polls.
+    fn spawn_status_refresh(&self) {
+        let client = self.client.clone();
+        let state = self.state.clone();
+        let repaint = self.repaint.clone();
+        tokio::spawn(async move {
+            let incoming = status::fetch_all(&client).await;
+            mutate_dashboard_state(&state, |guard| {
+                for (slot, maybe_health) in guard.health.iter_mut().zip(incoming) {
+                    if maybe_health.is_some() {
+                        *slot = maybe_health;
+                    }
+                }
+            });
+            repaint.request_repaint();
+        });
+    }
+
+    /// Collect local CLI telemetry (tokens, cache %, context %, active agents) without blocking polls.
+    fn spawn_telemetry_refresh(&self, custom_agy_binary: Option<String>) {
+        let state = self.state.clone();
+        let repaint = self.repaint.clone();
+        tokio::spawn(async move {
+            let incoming = telemetry::collect_all(custom_agy_binary).await;
+            let changed = mutate_dashboard_state(&state, |guard| {
+                if guard.telemetry != incoming {
+                    guard.telemetry = incoming;
+                    true
+                } else {
+                    false
+                }
+            });
+            if changed {
+                repaint.request_repaint();
+            }
+        });
     }
 
     /// Run a sign-in flow without blocking the poll loop, then report back and refresh.
@@ -529,16 +622,20 @@ impl Refresher {
 }
 
 /// Pause scheduled Claude polling for 5 minutes after an HTTP 429; any non-error clears the pause.
-fn update_claude_backoff(snap: &ProviderSnapshot, backoff_until: &mut Option<Instant>) {
+fn update_claude_backoff(snap: &mut ProviderSnapshot, backoff_until: &mut Option<Instant>) {
     if snap.provider != ProviderId::Claude {
         return;
     }
     match &snap.status {
         ProviderStatus::Error(msg) if msg.contains("429") => {
             *backoff_until = Some(Instant::now() + Duration::from_secs(300));
+            snap.backoff_until = Some(Utc::now() + ChronoDuration::seconds(300));
         }
         ProviderStatus::Error(_) => {}
-        _ => *backoff_until = None,
+        _ => {
+            *backoff_until = None;
+            snap.backoff_until = None;
+        }
     }
 }
 
@@ -590,6 +687,12 @@ fn apply_provider_update(
     if matches!(incoming.status, ProviderStatus::Error(_)) && !existing.buckets.is_empty() {
         existing.status = incoming.status;
         existing.last_error = incoming.last_error;
+        if incoming.poll_latency_ms.is_some() {
+            existing.poll_latency_ms = incoming.poll_latency_ms;
+        }
+        if incoming.backoff_until.is_some() {
+            existing.backoff_until = incoming.backoff_until;
+        }
     } else {
         *existing = incoming;
     }
@@ -665,15 +768,24 @@ mod tests {
         let rate_limited = || ProviderStatus::Error("HTTP 429".to_string());
         let mut backoff = None;
 
-        update_claude_backoff(&snap(ProviderId::ChatGpt, rate_limited()), &mut backoff);
+        let mut gpt = snap(ProviderId::ChatGpt, rate_limited());
+        update_claude_backoff(&mut gpt, &mut backoff);
         assert!(backoff.is_none());
-        update_claude_backoff(&snap(ProviderId::Claude, rate_limited()), &mut backoff);
+        assert!(gpt.backoff_until.is_none());
+
+        let mut cld_429 = snap(ProviderId::Claude, rate_limited());
+        update_claude_backoff(&mut cld_429, &mut backoff);
         assert!(backoff.is_some());
-        let offline = ProviderStatus::Error("offline".to_string());
-        update_claude_backoff(&snap(ProviderId::Claude, offline), &mut backoff);
+        assert!(cld_429.backoff_until.is_some());
+
+        let mut cld_offline = snap(ProviderId::Claude, ProviderStatus::Error("offline".to_string()));
+        update_claude_backoff(&mut cld_offline, &mut backoff);
         assert!(backoff.is_some());
-        update_claude_backoff(&snap(ProviderId::Claude, ProviderStatus::Connected), &mut backoff);
+
+        let mut cld_ok = snap(ProviderId::Claude, ProviderStatus::Connected);
+        update_claude_backoff(&mut cld_ok, &mut backoff);
         assert!(backoff.is_none());
+        assert!(cld_ok.backoff_until.is_none());
     }
 
     #[test]

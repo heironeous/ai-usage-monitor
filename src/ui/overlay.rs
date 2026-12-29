@@ -1,9 +1,11 @@
-use crate::history::{UsageHistory, UsageSample};
+use crate::history::{UsageHistory, UsageSample, STEADY_DAILY_WEEKLY_BUDGET_PCT};
 use crate::models::{
     read_dashboard_snapshot, ProviderId, ProviderSnapshot, ProviderStatus, StackStr, UsageBucket,
     WindowKind,
 };
 use crate::poller::PollerCommand;
+use crate::status::{IncidentLevel, ProviderHealth};
+use crate::telemetry::ProviderTelemetry;
 use crate::ui::icons;
 use crate::ui::{
     provider_accent_color, remaining_bar_color, theme_palette, ThemePalette, UsageMonitorApp,
@@ -27,15 +29,17 @@ pub fn render(app: &mut UsageMonitorApp, _ctx: &egui::Context, ui: &mut egui::Ui
     let mut toggle_collapse: Option<usize> = None;
 
     let best_headroom = if app.config.show_best_headroom {
-        snapshot_state.best_headroom_provider()
+        snapshot_state.best_headroom_provider(now)
     } else {
         None
     };
+    let next_refill = snapshot_state.next_refill(now);
 
     let avail = ui.available_rect_before_wrap();
+    let has_rec_bar = best_headroom.is_some() || next_refill.is_some();
     let footer_h = if app.config.compact_mode {
         26.0_f32
-    } else if best_headroom.is_some() {
+    } else if has_rec_bar {
         52.0_f32
     } else {
         32.0_f32
@@ -58,10 +62,22 @@ pub fn render(app: &mut UsageMonitorApp, _ctx: &egui::Context, ui: &mut egui::Ui
                         continue;
                     }
                     shown_any = true;
+                    let health = if app.config.show_provider_status {
+                        snapshot_state.health_for(provider_snap.provider)
+                    } else {
+                        None
+                    };
+                    let telemetry = if app.config.show_local_telemetry {
+                        Some(snapshot_state.telemetry_for(provider_snap.provider))
+                    } else {
+                        None
+                    };
                     if app.config.compact_mode {
                         render_compact_card(
                             ui,
                             provider_snap,
+                            health,
+                            telemetry,
                             &snapshot_state.history,
                             now,
                             now_local,
@@ -74,6 +90,8 @@ pub fn render(app: &mut UsageMonitorApp, _ctx: &egui::Context, ui: &mut egui::Ui
                         render_expanded_card(
                             ui,
                             provider_snap,
+                            health,
+                            telemetry,
                             &snapshot_state.history,
                             now,
                             now_local,
@@ -119,11 +137,11 @@ pub fn render(app: &mut UsageMonitorApp, _ctx: &egui::Context, ui: &mut egui::Ui
     ui.scope_builder(egui::UiBuilder::new().max_rect(footer_rect), |ui| {
         ui.set_clip_rect(footer_rect);
 
-        // Optional "Best headroom" quick recommendation bar in expanded mode
-        if !app.config.compact_mode
-            && let Some((best_pid, best_rem)) = best_headroom {
-                let accent = provider_accent_color(best_pid);
-                ui.horizontal(|ui| {
+        // Optional "Best headroom" & "Next refill" recommendation bar in expanded mode
+        if !app.config.compact_mode && has_rec_bar {
+            ui.horizontal(|ui| {
+                if let Some((best_pid, best_rem)) = best_headroom {
+                    let accent = provider_accent_color(best_pid);
                     let (dot_rect, _) = ui.allocate_exact_size(vec2(7.0, 7.0), Sense::hover());
                     ui.painter().circle_filled(
                         dot_rect.center(),
@@ -132,19 +150,61 @@ pub fn render(app: &mut UsageMonitorApp, _ctx: &egui::Context, ui: &mut egui::Ui
                     );
                     ui.painter().circle_filled(dot_rect.center(), 2.1, accent);
                     ui.label(
-                        egui::RichText::new("Most headroom")
+                        egui::RichText::new("Headroom")
                             .size(10.0)
                             .color(palette.text_muted),
                     );
                     badge(
                         ui,
-                        &format!("{} · {:.0}%", best_pid.display_name(), best_rem),
+                        &format!("{} · {:.0}%", best_pid.short_label(), best_rem),
                         Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 36),
                         accent,
-                    );
-                });
-                ui.add_space(3.0);
-            }
+                    )
+                    .on_hover_text(format!(
+                        "Most sustainable headroom (reset- and outage-aware): {} ({:.0}% min remaining)",
+                        best_pid.display_name(),
+                        best_rem
+                    ));
+                }
+
+                if let Some(refill) = &next_refill {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let accent = provider_accent_color(refill.provider);
+                        let cd = refill.countdown_stack(now);
+                        let mut text = StackStr::<28>::new();
+                        let _ = write!(
+                            text,
+                            "{} {} · {}",
+                            refill.provider.short_label(),
+                            refill.window_short,
+                            cd.as_str()
+                        );
+                        badge(
+                            ui,
+                            text.as_str(),
+                            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 26),
+                            Color32::from_rgb(203, 213, 225),
+                        )
+                        .on_hover_ui(|ui| {
+                            let local = refill.resets_at.with_timezone(&Local).format("%H:%M");
+                            ui.label(format!(
+                                "Soonest quota refill: {} · {} ({:.0}% left)\nResets at {}",
+                                refill.provider.display_name(),
+                                refill.bucket_label,
+                                refill.remaining_percent,
+                                local
+                            ));
+                        });
+                        ui.label(
+                            egui::RichText::new("Refill")
+                                .size(9.5)
+                                .color(palette.text_muted),
+                        );
+                    });
+                }
+            });
+            ui.add_space(3.0);
+        }
 
         // Subtle hairline refresh-cycle progress bar above footer
         draw_refresh_progress_hairline(
@@ -239,6 +299,8 @@ pub fn render(app: &mut UsageMonitorApp, _ctx: &egui::Context, ui: &mut egui::Ui
 fn render_compact_card(
     ui: &mut egui::Ui,
     snap: &ProviderSnapshot,
+    health: Option<&ProviderHealth>,
+    telemetry: Option<&ProviderTelemetry>,
     history: &UsageHistory,
     now: DateTime<Utc>,
     now_local: DateTime<Local>,
@@ -251,8 +313,12 @@ fn render_compact_card(
         .min_remaining_percent()
         .map(|m| m <= low_threshold)
         .unwrap_or(false);
-    let border_col = if is_low {
+    let is_overage = snap.credits.as_ref().is_some_and(|c| c.is_overage);
+    let is_severe_outage = health.is_some_and(|h| h.level.is_severe());
+    let border_col = if snap.is_throttled || is_low || is_severe_outage {
         Color32::from_rgba_unmultiplied(248, 113, 113, 185)
+    } else if is_overage {
+        Color32::from_rgba_unmultiplied(251, 191, 36, 175)
     } else {
         Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 60)
     };
@@ -278,13 +344,54 @@ fn render_compact_card(
                     .color(palette.text_primary),
             );
 
-            if is_low {
+            if let Some(h) = health
+                && h.level.is_incident()
+            {
+                render_health_indicator(ui, h, true);
+            }
+
+            if let Some(tel) = telemetry {
+                render_activity_pills(ui, tel, true);
+            }
+
+            if snap.is_throttled {
+                badge(
+                    ui,
+                    "THROTTLED",
+                    Color32::from_rgba_unmultiplied(239, 68, 68, 72),
+                    Color32::from_rgb(254, 202, 202),
+                );
+            } else if is_low {
                 badge(
                     ui,
                     "LOW",
                     Color32::from_rgba_unmultiplied(239, 68, 68, 58),
                     Color32::from_rgb(252, 165, 165),
                 );
+            }
+
+            if is_overage {
+                badge(
+                    ui,
+                    "OVR",
+                    Color32::from_rgba_unmultiplied(245, 158, 11, 58),
+                    Color32::from_rgb(253, 224, 71),
+                )
+                .on_hover_text("Spending paid overage credits");
+            }
+
+            if let Some(until) = snap.backoff_until {
+                let rem_secs = until.signed_duration_since(now).num_seconds();
+                if rem_secs > 0 {
+                    let mut buf = StackStr::<20>::new();
+                    let _ = write!(buf, "429 {}m", (rem_secs / 60).max(1));
+                    badge(
+                        ui,
+                        buf.as_str(),
+                        Color32::from_rgba_unmultiplied(245, 158, 11, 48),
+                        Color32::from_rgb(252, 211, 77),
+                    );
+                }
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -386,7 +493,14 @@ fn render_compact_bucket_row(
     // Lazy tooltip: zero String allocations or forecast computation unless actually hovered.
     row_resp.response.on_hover_ui(|ui| {
         let forecast = history.forecast(provider, bucket, now);
-        ui.label(bucket_hover_tooltip(bucket, now, now_local, forecast.as_ref()));
+        let weekly_today = history.weekly_burn_today(provider, bucket, now);
+        ui.label(bucket_hover_tooltip(
+            bucket,
+            now,
+            now_local,
+            forecast.as_ref(),
+            weekly_today,
+        ));
     });
 }
 
@@ -394,6 +508,8 @@ fn render_compact_bucket_row(
 fn render_expanded_card(
     ui: &mut egui::Ui,
     snap: &ProviderSnapshot,
+    health: Option<&ProviderHealth>,
+    telemetry: Option<&ProviderTelemetry>,
     history: &UsageHistory,
     now: DateTime<Utc>,
     now_local: DateTime<Local>,
@@ -412,12 +528,16 @@ fn render_expanded_card(
         .min_remaining_percent()
         .map(|m| m <= low_threshold)
         .unwrap_or(false);
+    let is_overage = snap.credits.as_ref().is_some_and(|c| c.is_overage);
+    let is_severe_outage = health.is_some_and(|h| h.level.is_severe());
     let is_stale = snap
         .last_updated
         .map(|ts| now.signed_duration_since(ts).num_seconds() > stale_after_secs)
         .unwrap_or(false);
-    let border_col = if is_low {
+    let border_col = if snap.is_throttled || is_low || is_severe_outage {
         Color32::from_rgba_unmultiplied(248, 113, 113, 185)
+    } else if is_overage {
+        Color32::from_rgba_unmultiplied(251, 191, 36, 175)
     } else {
         Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 72)
     };
@@ -476,22 +596,8 @@ fn render_expanded_card(
                 );
             }
 
-            if is_low {
-                badge(
-                    ui,
-                    "LOW",
-                    Color32::from_rgba_unmultiplied(239, 68, 68, 60),
-                    Color32::from_rgb(252, 165, 165),
-                );
-            }
-
-            if is_stale {
-                badge(
-                    ui,
-                    "stale",
-                    Color32::from_rgba_unmultiplied(245, 158, 11, 45),
-                    Color32::from_rgb(252, 211, 77),
-                );
+            if let Some(h) = health {
+                render_health_indicator(ui, h, false);
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -541,18 +647,21 @@ fn render_expanded_card(
                         palette.text_muted,
                     )
                     .on_hover_ui(|ui| {
-                        let tip = match (&snap.account_label, snap.last_updated) {
-                            (Some(acct), Some(ts)) => format!(
-                                "{acct} · updated {}",
-                                ts.with_timezone(&Local).format("%H:%M:%S")
-                            ),
-                            (Some(acct), None) => acct.clone(),
-                            (None, Some(ts)) => {
-                                format!("Updated {}", ts.with_timezone(&Local).format("%H:%M:%S"))
-                            }
-                            (None, None) => "Connected".to_string(),
-                        };
-                        ui.label(tip);
+                        let mut parts = Vec::new();
+                        if let Some(acct) = &snap.account_label {
+                            parts.push(acct.clone());
+                        }
+                        if let Some(ts) = snap.last_updated {
+                            parts.push(format!("updated {}", ts.with_timezone(&Local).format("%H:%M:%S")));
+                        }
+                        if let Some(ms) = snap.poll_latency_ms {
+                            parts.push(format!("{ms} ms"));
+                        }
+                        if parts.is_empty() {
+                            ui.label("Connected");
+                        } else {
+                            ui.label(parts.join(" · "));
+                        }
                     });
                 }
             });
@@ -560,6 +669,96 @@ fn render_expanded_card(
 
         if collapsed {
             return;
+        }
+
+        // Dedicated wrapping badge sub-row for alerts, live agent activity, backoff, and latency
+        // so the header title row never collides with the right-aligned auth/refresh controls.
+        let has_backoff = snap
+            .backoff_until
+            .is_some_and(|until| until.signed_duration_since(now).num_seconds() > 0);
+        let has_slow_latency = snap.poll_latency_ms.is_some_and(|ms| ms >= 2500);
+        let has_activity = telemetry.is_some_and(|t| t.active_sessions > 0 || t.waiting_sessions > 0);
+        if snap.is_throttled
+            || is_low
+            || is_overage
+            || has_backoff
+            || has_slow_latency
+            || is_stale
+            || has_activity
+        {
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(5.0, 3.0);
+                if let Some(tel) = telemetry {
+                    render_activity_pills(ui, tel, false);
+                }
+                if snap.is_throttled {
+                    badge(
+                        ui,
+                        "THROTTLED",
+                        Color32::from_rgba_unmultiplied(239, 68, 68, 72),
+                        Color32::from_rgb(254, 202, 202),
+                    )
+                    .on_hover_text(
+                        "Provider reports rate limit reached (requests currently blocked)",
+                    );
+                } else if is_low {
+                    badge(
+                        ui,
+                        "LOW",
+                        Color32::from_rgba_unmultiplied(239, 68, 68, 60),
+                        Color32::from_rgb(252, 165, 165),
+                    );
+                }
+                if is_overage {
+                    badge(
+                        ui,
+                        "OVERAGE",
+                        Color32::from_rgba_unmultiplied(245, 158, 11, 58),
+                        Color32::from_rgb(253, 224, 71),
+                    )
+                    .on_hover_text(
+                        "Spending paid extra-usage credits beyond included subscription quota",
+                    );
+                }
+                if let Some(until) = snap.backoff_until {
+                    let rem_secs = until.signed_duration_since(now).num_seconds();
+                    if rem_secs > 0 {
+                        let mut buf = StackStr::<20>::new();
+                        let _ = write!(buf, "Retry {}m {:02}s", rem_secs / 60, rem_secs % 60);
+                        badge(
+                            ui,
+                            buf.as_str(),
+                            Color32::from_rgba_unmultiplied(245, 158, 11, 48),
+                            Color32::from_rgb(252, 211, 77),
+                        )
+                        .on_hover_text(
+                            "Backing off scheduled polls after HTTP 429 (click Refresh to retry now)",
+                        );
+                    }
+                }
+                if let Some(ms) = snap.poll_latency_ms
+                    && ms >= 2500
+                {
+                    let mut lat_buf = StackStr::<12>::new();
+                    let _ = write!(lat_buf, "{:.1}s", ms as f64 / 1000.0);
+                    badge(
+                        ui,
+                        lat_buf.as_str(),
+                        Color32::from_rgba_unmultiplied(245, 158, 11, 36),
+                        Color32::from_rgb(252, 211, 77),
+                    )
+                    .on_hover_text(format!("Slow provider response ({ms} ms)"));
+                }
+                if is_stale {
+                    badge(
+                        ui,
+                        "stale",
+                        Color32::from_rgba_unmultiplied(245, 158, 11, 45),
+                        Color32::from_rgb(252, 211, 77),
+                    );
+                }
+            });
         }
 
         ui.add_space(6.0);
@@ -640,9 +839,50 @@ fn render_expanded_card(
                             egui::RichText::new(&credits.detail)
                                 .size(10.5)
                                 .strong()
-                                .color(palette.text_primary),
+                                .color(if credits.is_overage {
+                                    Color32::from_rgb(253, 224, 71)
+                                } else {
+                                    palette.text_primary
+                                }),
                         );
                     });
+                    if let Some(used_pct) = credits.used_percent {
+                        ui.add_space(2.0);
+                        let overage_col = if used_pct >= 80.0 {
+                            Color32::from_rgb(248, 113, 113)
+                        } else {
+                            Color32::from_rgb(251, 191, 36)
+                        };
+                        let w = ui.available_width();
+                        draw_usage_bar(ui, w, 5.0, used_pct.clamp(0.0, 100.0), None, overage_col)
+                            .on_hover_text(format!("{:.0}% of extra-usage budget spent", used_pct));
+                    }
+                }
+
+                if let Some(rc) = &snap.reset_credits
+                    && rc.available_count > 0
+                {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("Reset credits:")
+                                .size(10.0)
+                                .color(palette.text_muted),
+                        );
+                        ui.label(
+                            egui::RichText::new(rc.summary_text(now))
+                                .size(10.0)
+                                .strong()
+                                .color(Color32::from_rgb(125, 211, 252)),
+                        );
+                    });
+                }
+
+                if let Some(tel) = telemetry
+                    && (tel.today_total_tokens() > 0 || tel.active_context_percent.is_some())
+                {
+                    ui.add_space(5.0);
+                    render_telemetry_strip(ui, tel, palette);
                 }
 
                 if let Some(err) = &snap.last_error {
@@ -734,11 +974,18 @@ fn render_expanded_bucket(
     let full_w = ui.available_width();
     let pace_mark = bucket.time_remaining_percent(now);
     let bar_resp = draw_usage_bar(ui, full_w, 8.0, rem, pace_mark, bar_col);
+    let weekly_today = history.weekly_burn_today(provider, bucket, now);
     bar_resp.on_hover_ui(|ui| {
         let fc = forecast
             .clone()
             .or_else(|| history.forecast(provider, bucket, now));
-        ui.label(bucket_hover_tooltip(bucket, now, now_local, fc.as_ref()));
+        ui.label(bucket_hover_tooltip(
+            bucket,
+            now,
+            now_local,
+            fc.as_ref(),
+            weekly_today,
+        ));
     });
     ui.add_space(2.5);
 
@@ -758,7 +1005,26 @@ fn render_expanded_bucket(
         );
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if let Some(fc) = &forecast {
+            if let Some(burned) = weekly_today {
+                let over_steady = burned > STEADY_DAILY_WEEKLY_BUDGET_PCT;
+                let (bg, fg) = if over_steady {
+                    (
+                        Color32::from_rgba_unmultiplied(245, 158, 11, 34),
+                        Color32::from_rgb(252, 211, 77),
+                    )
+                } else {
+                    (
+                        Color32::from_rgba_unmultiplied(167, 139, 250, 28),
+                        Color32::from_rgb(196, 181, 253),
+                    )
+                };
+                let mut buf = StackStr::<16>::new();
+                let _ = write!(buf, "Today -{:.0}%", burned);
+                badge(ui, buf.as_str(), bg, fg).on_hover_text(format!(
+                    "Burned {:.1}% of weekly budget today (steady pace: {:.1}%/day)",
+                    burned, STEADY_DAILY_WEEKLY_BUDGET_PCT
+                ));
+            } else if let Some(fc) = &forecast {
                 let (bg, fg) = if fc.is_warning() {
                     (
                         Color32::from_rgba_unmultiplied(245, 158, 11, 34),
@@ -1025,6 +1291,7 @@ fn bucket_hover_tooltip(
     now: DateTime<Utc>,
     now_local: DateTime<Local>,
     forecast: Option<&crate::history::BurnForecast>,
+    weekly_burn_today: Option<f64>,
 ) -> String {
     let mut lines = vec![format!(
         "{} — {:.1}% left ({:.1}% used)",
@@ -1041,6 +1308,12 @@ fn bucket_hover_tooltip(
     if let Some(pace) = bucket.pacing_summary(now) {
         lines.push(pace);
     }
+    if let Some(burned) = weekly_burn_today {
+        lines.push(format!(
+            "Burned {:.1}% of weekly budget today (steady: {:.1}%/day)",
+            burned, STEADY_DAILY_WEEKLY_BUDGET_PCT
+        ));
+    }
     if let Some(fc) = forecast {
         lines.push(fc.short_text());
     }
@@ -1056,4 +1329,218 @@ fn badge(ui: &mut egui::Ui, text: &str, fill: Color32, text_color: Color32) -> e
             ui.label(egui::RichText::new(text).size(9.5).strong().color(text_color));
         })
         .response
+}
+
+fn render_health_indicator(ui: &mut egui::Ui, health: &ProviderHealth, compact: bool) {
+    let (dot_col, bg_col, fg_col) = match health.level {
+        IncidentLevel::Operational => (
+            Color32::from_rgb(52, 211, 153),
+            Color32::TRANSPARENT,
+            Color32::from_rgb(52, 211, 153),
+        ),
+        IncidentLevel::Maintenance => (
+            Color32::from_rgb(96, 165, 250),
+            Color32::from_rgba_unmultiplied(59, 130, 246, 42),
+            Color32::from_rgb(147, 197, 253),
+        ),
+        IncidentLevel::Degraded => (
+            Color32::from_rgb(251, 191, 36),
+            Color32::from_rgba_unmultiplied(245, 158, 11, 48),
+            Color32::from_rgb(253, 224, 71),
+        ),
+        IncidentLevel::PartialOutage | IncidentLevel::MajorOutage => (
+            Color32::from_rgb(248, 113, 113),
+            Color32::from_rgba_unmultiplied(239, 68, 68, 62),
+            Color32::from_rgb(254, 202, 202),
+        ),
+    };
+
+    let resp = if !health.level.is_incident() || compact {
+        let (rect, resp) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::click());
+        let c = rect.center();
+        ui.painter().circle_filled(
+            c,
+            3.8,
+            Color32::from_rgba_unmultiplied(dot_col.r(), dot_col.g(), dot_col.b(), 55),
+        );
+        ui.painter().circle_filled(c, 2.2, dot_col);
+        resp
+    } else {
+        let resp = badge(ui, health.level.short_label(), bg_col, fg_col);
+        ui.interact(resp.rect, ui.id().with(&health.status_url), Sense::click())
+    };
+
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if resp.clicked() {
+        let _ = crate::auth::open_browser(&health.status_url);
+    }
+    resp.on_hover_ui(|ui| {
+        let checked = health.checked_at.with_timezone(&Local).format("%H:%M");
+        ui.label(format!(
+            "{}\nChecked {} · click to open status page",
+            health.description, checked
+        ));
+    });
+}
+
+fn render_activity_pills(ui: &mut egui::Ui, tel: &ProviderTelemetry, compact: bool) {
+    if tel.active_sessions > 0 {
+        let mut buf = StackStr::<16>::new();
+        if compact {
+            let _ = write!(buf, "{} run", tel.active_sessions);
+        } else {
+            let _ = write!(buf, "{} active", tel.active_sessions);
+        }
+        badge(
+            ui,
+            buf.as_str(),
+            Color32::from_rgba_unmultiplied(16, 185, 129, 44),
+            Color32::from_rgb(110, 231, 183),
+        )
+        .on_hover_text(format!(
+            "{} local CLI session(s) actively running",
+            tel.active_sessions
+        ));
+    }
+    if tel.waiting_sessions > 0 {
+        let mut buf = StackStr::<16>::new();
+        if compact {
+            let _ = write!(buf, "{} wait", tel.waiting_sessions);
+        } else {
+            let _ = write!(buf, "{} waiting", tel.waiting_sessions);
+        }
+        badge(
+            ui,
+            buf.as_str(),
+            Color32::from_rgba_unmultiplied(245, 158, 11, 48),
+            Color32::from_rgb(253, 224, 71),
+        )
+        .on_hover_text(format!(
+            "{} local CLI session(s) awaiting your input or tool approval",
+            tel.waiting_sessions
+        ));
+    }
+}
+
+fn render_telemetry_strip(
+    ui: &mut egui::Ui,
+    tel: &ProviderTelemetry,
+    palette: ThemePalette,
+) {
+    let total = tel.today_total_tokens();
+    let row = egui::Frame::NONE
+        .fill(Color32::from_rgba_unmultiplied(15, 23, 42, 95))
+        .corner_radius(CornerRadius::same(6))
+        .stroke(Stroke::new(
+            0.7_f32,
+            Color32::from_rgba_unmultiplied(
+                palette.border_rgb.0,
+                palette.border_rgb.1,
+                palette.border_rgb.2,
+                34,
+            ),
+        ))
+        .inner_margin(egui::Margin::symmetric(7, 3))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if total > 0 {
+                    ui.label(
+                        egui::RichText::new(format!("{} tok", ProviderTelemetry::format_tokens(total)))
+                            .size(9.5)
+                            .monospace()
+                            .color(palette.text_primary),
+                    );
+                    if tel.today_api_equiv_usd >= 0.01 {
+                        ui.label(
+                            egui::RichText::new(format!("~${:.2}", tel.today_api_equiv_usd))
+                                .size(9.5)
+                                .monospace()
+                                .color(Color32::from_rgb(125, 211, 252)),
+                        );
+                    }
+                }
+                if let Some(hit) = tel.cache_hit_ratio {
+                    let col = if hit < 70.0 {
+                        Color32::from_rgb(251, 191, 36)
+                    } else {
+                        Color32::from_rgb(52, 211, 153)
+                    };
+                    ui.label(
+                        egui::RichText::new(format!("Cache {:.0}%", hit))
+                            .size(9.5)
+                            .monospace()
+                            .strong()
+                            .color(col),
+                    );
+                }
+                if let Some(ctx_pct) = tel.active_context_percent {
+                    let col = if ctx_pct >= 85.0 {
+                        Color32::from_rgb(248, 113, 113)
+                    } else if ctx_pct >= 70.0 {
+                        Color32::from_rgb(251, 191, 36)
+                    } else {
+                        palette.text_muted
+                    };
+                    ui.label(
+                        egui::RichText::new(format!("Ctx {:.0}%", ctx_pct))
+                            .size(9.5)
+                            .monospace()
+                            .strong()
+                            .color(col),
+                    );
+                }
+            });
+        });
+
+    row.response.on_hover_ui(|ui| {
+        let mut lines = Vec::new();
+        lines.push("Today's local CLI telemetry:".to_string());
+        if total > 0 {
+            lines.push(format!(
+                "Input: {} · Cached read: {} · Output: {}",
+                ProviderTelemetry::format_tokens(tel.today_input_tokens),
+                ProviderTelemetry::format_tokens(tel.today_cache_read_tokens),
+                ProviderTelemetry::format_tokens(tel.today_output_tokens),
+            ));
+            if tel.today_cache_create_tokens > 0 {
+                lines.push(format!(
+                    "Cache write: {}",
+                    ProviderTelemetry::format_tokens(tel.today_cache_create_tokens)
+                ));
+            }
+            if tel.today_reasoning_tokens > 0 {
+                lines.push(format!(
+                    "Reasoning: {}",
+                    ProviderTelemetry::format_tokens(tel.today_reasoning_tokens)
+                ));
+            }
+            lines.push(format!(
+                "Estimated API-equivalent value today: ~${:.2}",
+                tel.today_api_equiv_usd
+            ));
+        }
+        if let Some(hit) = tel.cache_hit_ratio {
+            lines.push(format!(
+                "Prompt cache hit rate: {:.1}%{}",
+                hit,
+                if hit < 70.0 {
+                    " (low — context churn burns quota faster)"
+                } else {
+                    ""
+                }
+            ));
+        }
+        if let Some(ctx_pct) = tel.active_context_percent {
+            let model_str = tel
+                .active_model
+                .as_deref()
+                .map(|m| format!(" ({m})"))
+                .unwrap_or_default();
+            lines.push(format!("Latest session context fill: {:.0}%{model_str}", ctx_pct));
+        }
+        ui.label(lines.join("\n"));
+    });
 }

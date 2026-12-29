@@ -158,6 +158,26 @@ pub fn render(app: &mut UsageMonitorApp, ctx: &egui::Context, ui: &mut egui::Ui)
 
                 if ui
                     .checkbox(
+                        &mut app.config.show_provider_status,
+                        "Show live provider incident / status indicator",
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+
+                if ui
+                    .checkbox(
+                        &mut app.config.show_local_telemetry,
+                        "Show local CLI telemetry (tokens, cache %, context, active agents)",
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+
+                if ui
+                    .checkbox(
                         &mut app.config.hover_brighten,
                         "Auto-brighten overlay when hovered",
                     )
@@ -355,6 +375,16 @@ pub fn render(app: &mut UsageMonitorApp, ctx: &egui::Context, ui: &mut egui::Ui)
 
                         if provider == ProviderId::Antigravity {
                             ui.add_space(4.0);
+                            if ui
+                                .checkbox(
+                                    &mut app.config.providers.include_agy_partner_pool,
+                                    "Include 3rd-party / partner quota pool",
+                                )
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                            ui.add_space(2.0);
                             ui.horizontal(|ui| {
                                 ui.label(
                                     egui::RichText::new("agy path (optional):")

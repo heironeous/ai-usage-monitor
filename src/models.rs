@@ -1,4 +1,6 @@
 use crate::history::UsageHistory;
+use crate::status::ProviderHealth;
+use crate::telemetry::ProviderTelemetry;
 use chrono::{DateTime, Local, Utc};
 use serde::{Deserialize, Serialize};
 use std::fmt::{self, Write as _};
@@ -314,6 +316,45 @@ impl UsageBucket {
 pub struct CreditsInfo {
     pub label: String,
     pub detail: String,
+    /// Optional 0.0..=100.0 utilization when a cap/limit is known (e.g. Claude Extra Usage).
+    #[serde(default)]
+    pub used_percent: Option<f64>,
+    /// True when the account is actively spending paid overage credits beyond included quota.
+    #[serde(default)]
+    pub is_overage: bool,
+}
+
+/// Banked manual rate-limit reset credits (e.g. ChatGPT WHAM reset credits).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResetCreditsInfo {
+    pub available_count: u32,
+    pub next_expires_at: Option<DateTime<Utc>>,
+}
+
+impl ResetCreditsInfo {
+    pub fn summary_text(&self, now: DateTime<Utc>) -> String {
+        let noun = if self.available_count == 1 {
+            "reset"
+        } else {
+            "resets"
+        };
+        if let Some(exp) = self.next_expires_at {
+            let secs = exp.signed_duration_since(now).num_seconds();
+            if secs > 0 {
+                let days = secs / 86_400;
+                let hours = (secs % 86_400) / 3_600;
+                let exp_str = if days > 0 {
+                    format!("{days}d {hours}h")
+                } else if hours > 0 {
+                    format!("{hours}h")
+                } else {
+                    format!("{}m", (secs / 60).max(1))
+                };
+                return format!("{} {noun} banked · next exp {exp_str}", self.available_count);
+            }
+        }
+        format!("{} {noun} banked", self.available_count)
+    }
 }
 
 /// How credentials were obtained for a provider.
@@ -361,6 +402,18 @@ pub struct ProviderSnapshot {
     pub account_label: Option<String>,
     pub buckets: Vec<UsageBucket>,
     pub credits: Option<CreditsInfo>,
+    /// True when the provider explicitly reports requests are currently blocked / limit reached.
+    #[serde(default)]
+    pub is_throttled: bool,
+    /// Optional banked rate-limit reset credits (e.g. ChatGPT WHAM).
+    #[serde(default)]
+    pub reset_credits: Option<ResetCreditsInfo>,
+    /// Round-trip latency of the most recent fetch attempt in milliseconds.
+    #[serde(default)]
+    pub poll_latency_ms: Option<u64>,
+    /// When set and in the future, scheduled polling is paused (e.g. after HTTP 429).
+    #[serde(default)]
+    pub backoff_until: Option<DateTime<Utc>>,
     pub last_updated: Option<DateTime<Utc>>,
     pub last_error: Option<String>,
 }
@@ -376,6 +429,10 @@ impl ProviderSnapshot {
             account_label: None,
             buckets: Vec::new(),
             credits: None,
+            is_throttled: false,
+            reset_credits: None,
+            poll_latency_ms: None,
+            backoff_until: None,
             last_updated: None,
             last_error: None,
         }
@@ -421,10 +478,78 @@ impl ProviderSnapshot {
     }
 }
 
+/// Soonest active quota reset across connected providers.
+#[derive(Debug, Clone)]
+pub struct NextRefillInfo {
+    pub provider: ProviderId,
+    pub bucket_label: String,
+    pub window_short: String,
+    pub resets_at: DateTime<Utc>,
+    pub remaining_percent: f64,
+}
+
+impl NextRefillInfo {
+    pub fn countdown_stack(&self, now: DateTime<Utc>) -> StackStr<20> {
+        let mut out = StackStr::<20>::new();
+        let total_secs = self.resets_at.signed_duration_since(now).num_seconds();
+        if total_secs <= 0 {
+            let _ = out.write_str("now");
+            return out;
+        }
+        let days = total_secs / 86_400;
+        let hours = (total_secs % 86_400) / 3_600;
+        let mins = (total_secs % 3_600) / 60;
+        if days > 0 {
+            let _ = write!(out, "{}d {}h", days, hours);
+        } else if hours > 0 {
+            let _ = write!(out, "{}h {:02}m", hours, mins);
+        } else if mins > 0 {
+            let _ = write!(out, "{}m", mins);
+        } else {
+            let _ = out.write_str("<1m");
+        }
+        out
+    }
+}
+
+/// Effective headroom score for a bucket that accounts for imminent resets and weekly pacing,
+/// so a short window resetting in 10 minutes doesn't look worse than a weekly pool locked for 5 days.
+fn effective_bucket_headroom(bucket: &UsageBucket, now: DateTime<Utc>) -> f64 {
+    let base = bucket.remaining_percent;
+    if bucket.window_inactive {
+        return base;
+    }
+    let Some(reset) = bucket.resets_at else {
+        return base;
+    };
+    let secs_to_reset = reset.signed_duration_since(now).num_seconds();
+    if secs_to_reset <= 0 {
+        return 100.0;
+    }
+
+    let mut score = base;
+    // Short window resetting within the hour is about to refill -> grant proportional relief bonus.
+    if secs_to_reset < 3_600 {
+        let closeness = 1.0 - (secs_to_reset as f64 / 3_600.0);
+        score += (100.0 - base) * closeness * 0.75;
+    }
+
+    // Weekly bucket significantly behind steady pacing gets a mild sustainability penalty.
+    if bucket.window == WindowKind::Weekly
+        && let Some(time_rem) = bucket.time_remaining_percent(now)
+        && time_rem > base + 10.0
+    {
+        score -= (time_rem - base) * 0.25;
+    }
+
+    score.clamp(0.0, 100.0)
+}
 /// Live dashboard state shared between the background poller and the GUI.
 #[derive(Debug, Clone)]
 pub struct DashboardState {
     pub providers: [ProviderSnapshot; 3],
+    pub health: [Option<ProviderHealth>; 3],
+    pub telemetry: [ProviderTelemetry; 3],
     pub history: UsageHistory,
     pub is_refreshing: bool,
     pub last_refresh: Option<DateTime<Utc>>,
@@ -439,11 +564,23 @@ impl DashboardState {
                 ProviderSnapshot::initial(ProviderId::Claude),
                 ProviderSnapshot::initial(ProviderId::ChatGpt),
             ],
+            health: [None, None, None],
+            telemetry: Default::default(),
             history: UsageHistory::default(),
             is_refreshing: true,
             last_refresh: None,
             next_refresh_at: None,
         }
+    }
+
+    #[inline]
+    pub fn health_for(&self, id: ProviderId) -> Option<&ProviderHealth> {
+        self.health[id.index()].as_ref()
+    }
+
+    #[inline]
+    pub fn telemetry_for(&self, id: ProviderId) -> &ProviderTelemetry {
+        &self.telemetry[id.index()]
     }
 
     #[inline]
@@ -456,11 +593,11 @@ impl DashboardState {
         &mut self.providers[id.index()]
     }
 
-    /// Return the connected provider with the highest minimum remaining headroom,
-    /// when at least 2 providers are connected with active buckets (zero allocations).
-    pub fn best_headroom_provider(&self) -> Option<(ProviderId, f64)> {
+    /// Return the connected, healthy, non-throttled provider with the best reset-aware headroom,
+    /// paired with its actual minimum remaining percentage, when at least 2 providers are available.
+    pub fn best_headroom_provider(&self, now: DateTime<Utc>) -> Option<(ProviderId, f64)> {
         let mut count = 0u8;
-        let mut best: Option<(ProviderId, f64)> = None;
+        let mut best: Option<(ProviderId, f64, f64)> = None;
 
         for p in &self.providers {
             if matches!(
@@ -469,15 +606,72 @@ impl DashboardState {
             ) {
                 continue;
             }
-            if let Some(rem) = p.min_remaining_percent() {
-                count += 1;
-                if best.map(|(_, b)| rem > b).unwrap_or(true) {
-                    best = Some((p.provider, rem));
+            if p.is_throttled {
+                continue;
+            }
+            if self.health_for(p.provider).is_some_and(|h| h.level.is_severe()) {
+                continue;
+            }
+            let Some(raw_min) = p.min_remaining_percent() else {
+                continue;
+            };
+            let eff_min = p
+                .buckets
+                .iter()
+                .map(|b| effective_bucket_headroom(b, now))
+                .reduce(f64::min)
+                .unwrap_or(raw_min);
+
+            count += 1;
+            if best.map(|(_, b_eff, _)| eff_min > b_eff).unwrap_or(true) {
+                best = Some((p.provider, eff_min, raw_min));
+            }
+        }
+
+        if count >= 2 {
+            best.map(|(pid, _, raw_min)| (pid, raw_min))
+        } else {
+            None
+        }
+    }
+
+    /// Find the soonest active non-full bucket reset across all enabled, connected providers.
+    pub fn next_refill(&self, now: DateTime<Utc>) -> Option<NextRefillInfo> {
+        let mut soonest: Option<NextRefillInfo> = None;
+
+        for p in &self.providers {
+            if matches!(
+                p.status,
+                ProviderStatus::Disabled | ProviderStatus::AuthRequired(_)
+            ) {
+                continue;
+            }
+            for b in &p.buckets {
+                if b.window_inactive || b.remaining_percent >= 95.0 {
+                    continue;
+                }
+                let Some(reset) = b.resets_at else {
+                    continue;
+                };
+                if reset <= now {
+                    continue;
+                }
+                if soonest
+                    .as_ref()
+                    .is_none_or(|cur| reset < cur.resets_at)
+                {
+                    soonest = Some(NextRefillInfo {
+                        provider: p.provider,
+                        bucket_label: b.label.clone(),
+                        window_short: b.window.short_label().to_string(),
+                        resets_at: reset,
+                        remaining_percent: b.remaining_percent,
+                    });
                 }
             }
         }
 
-        if count >= 2 { best } else { None }
+        soonest
     }
 }
 
@@ -568,5 +762,106 @@ mod tests {
         assert!((time_rem - 50.0).abs() < 1.0);
         let summary = b.pacing_summary(now).unwrap();
         assert!(summary.contains("Under pace"));
+    }
+
+    #[test]
+    fn reset_credits_formats_expiry_and_legacy_cache_deserializes() {
+        let now = Utc::now();
+        let rc = ResetCreditsInfo {
+            available_count: 2,
+            next_expires_at: Some(now + Duration::hours(50)),
+        };
+        let text = rc.summary_text(now);
+        assert!(text.contains("2 resets banked"));
+        assert!(text.contains("2d"));
+
+        // Older cache.json entries lack new fields; #[serde(default)] must keep them valid.
+        let legacy = r#"{
+          "provider": "claude",
+          "status": "Connected",
+          "auth_source": null,
+          "plan_name": "Subscription",
+          "account_label": null,
+          "buckets": [],
+          "credits": {"label": "Extra", "detail": "$1.00"},
+          "last_updated": null,
+          "last_error": null
+        }"#;
+        let snap: ProviderSnapshot = serde_json::from_str(legacy).unwrap();
+        assert!(!snap.is_throttled);
+        assert!(snap.reset_credits.is_none());
+        assert!(!snap.credits.unwrap().is_overage);
+    }
+
+    #[test]
+    fn best_headroom_is_reset_and_outage_aware_and_finds_next_refill() {
+        let now = Utc::now();
+        let mut state = DashboardState::new();
+
+        // Antigravity: 5h at 18% BUT resets in 10 min, 7d at 80% -> about to refill!
+        *state.get_mut(ProviderId::Antigravity) = ProviderSnapshot {
+            status: ProviderStatus::Connected,
+            buckets: vec![
+                UsageBucket::from_remaining_fraction(
+                    "Gemini · 5-Hour",
+                    None,
+                    WindowKind::FiveHour,
+                    0.18,
+                    Some(now + Duration::minutes(10)),
+                ),
+                UsageBucket::from_remaining_fraction(
+                    "Gemini · Weekly",
+                    None,
+                    WindowKind::Weekly,
+                    0.80,
+                    Some(now + Duration::hours(100)),
+                ),
+            ],
+            ..ProviderSnapshot::with_status(ProviderId::Antigravity, ProviderStatus::Connected)
+        };
+
+        // ChatGPT: 5h at 40% (resets in 4h), 7d at 25% (resets in 5 days -> weekly constrained!)
+        *state.get_mut(ProviderId::ChatGpt) = ProviderSnapshot {
+            status: ProviderStatus::Connected,
+            buckets: vec![
+                UsageBucket::from_remaining_fraction(
+                    "5-Hour Window",
+                    None,
+                    WindowKind::FiveHour,
+                    0.40,
+                    Some(now + Duration::hours(4)),
+                ),
+                UsageBucket::from_remaining_fraction(
+                    "Weekly Limit",
+                    None,
+                    WindowKind::Weekly,
+                    0.25,
+                    Some(now + Duration::hours(120)),
+                ),
+            ],
+            ..ProviderSnapshot::with_status(ProviderId::ChatGpt, ProviderStatus::Connected)
+        };
+
+        // Claude: throttled (must be skipped despite high raw weekly)
+        *state.get_mut(ProviderId::Claude) = ProviderSnapshot {
+            status: ProviderStatus::Connected,
+            is_throttled: true,
+            buckets: vec![UsageBucket::from_remaining_fraction(
+                "Weekly",
+                None,
+                WindowKind::Weekly,
+                0.90,
+                Some(now + Duration::hours(100)),
+            )],
+            ..ProviderSnapshot::with_status(ProviderId::Claude, ProviderStatus::Connected)
+        };
+
+        let (best_pid, _) = state.best_headroom_provider(now).expect("should pick best");
+        assert_eq!(best_pid, ProviderId::Antigravity);
+
+        let refill = state.next_refill(now).expect("should find soonest refill");
+        assert_eq!(refill.provider, ProviderId::Antigravity);
+        assert_eq!(refill.window_short, "5h");
+        assert_eq!(refill.countdown_stack(now).as_str(), "10m");
     }
 }
