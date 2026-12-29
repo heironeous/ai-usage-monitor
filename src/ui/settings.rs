@@ -315,6 +315,16 @@ pub fn render(app: &mut UsageMonitorApp, ctx: &egui::Context, ui: &mut egui::Ui)
 
                         if provider == ProviderId::Antigravity {
                             ui.add_space(4.0);
+                            if ui
+                                .checkbox(
+                                    &mut app.config.providers.include_agy_partner_pool,
+                                    "Include 3rd-party / partner quota pool",
+                                )
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                            ui.add_space(2.0);
                             ui.horizontal(|ui| {
                                 ui.label(
                                     egui::RichText::new("agy path (optional):")

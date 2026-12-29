@@ -91,6 +91,8 @@ pub struct ProvidersConfig {
     pub chatgpt_enabled: bool,
     /// Optional custom path to the `agy` CLI binary (if not on PATH).
     pub agy_binary_path: Option<String>,
+    /// Include Antigravity's shared 3rd-party / partner model quota pool in the HUD.
+    pub include_agy_partner_pool: bool,
 }
 
 impl Default for ProvidersConfig {
@@ -100,6 +102,7 @@ impl Default for ProvidersConfig {
             claude_enabled: true,
             chatgpt_enabled: true,
             agy_binary_path: None,
+            include_agy_partner_pool: false,
         }
     }
 }
@@ -148,8 +151,11 @@ pub struct OAuthTokenRecord {
     pub expires_at_ms: Option<i64>,
     /// Optional account/organization ID (used by ChatGPT `ChatGPT-Account-Id` header).
     pub account_id: Option<String>,
-    /// Optional user email/label extracted from token.
+    /// Optional user email/label extracted from token or profile.
     pub account_label: Option<String>,
+    /// Optional human-readable subscription tier (e.g. "Max 5x", "Pro").
+    #[serde(default)]
+    pub plan_label: Option<String>,
 }
 
 impl OAuthTokenRecord {

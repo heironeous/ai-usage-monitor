@@ -231,6 +231,10 @@ mod tests {
                 Some(now + Duration::minutes(reset_in_mins)),
             )],
             credits: None,
+            is_throttled: false,
+            reset_credits: None,
+            poll_latency_ms: None,
+            backoff_until: None,
             last_updated: Some(now),
             last_error: None,
         }

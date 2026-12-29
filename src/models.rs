@@ -314,6 +314,45 @@ impl UsageBucket {
 pub struct CreditsInfo {
     pub label: String,
     pub detail: String,
+    /// Optional 0.0..=100.0 utilization when a cap/limit is known (e.g. Claude Extra Usage).
+    #[serde(default)]
+    pub used_percent: Option<f64>,
+    /// True when the account is actively spending paid overage credits beyond included quota.
+    #[serde(default)]
+    pub is_overage: bool,
+}
+
+/// Banked manual rate-limit reset credits (e.g. ChatGPT WHAM reset credits).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResetCreditsInfo {
+    pub available_count: u32,
+    pub next_expires_at: Option<DateTime<Utc>>,
+}
+
+impl ResetCreditsInfo {
+    pub fn summary_text(&self, now: DateTime<Utc>) -> String {
+        let noun = if self.available_count == 1 {
+            "reset"
+        } else {
+            "resets"
+        };
+        if let Some(exp) = self.next_expires_at {
+            let secs = exp.signed_duration_since(now).num_seconds();
+            if secs > 0 {
+                let days = secs / 86_400;
+                let hours = (secs % 86_400) / 3_600;
+                let exp_str = if days > 0 {
+                    format!("{days}d {hours}h")
+                } else if hours > 0 {
+                    format!("{hours}h")
+                } else {
+                    format!("{}m", (secs / 60).max(1))
+                };
+                return format!("{} {noun} banked · next exp {exp_str}", self.available_count);
+            }
+        }
+        format!("{} {noun} banked", self.available_count)
+    }
 }
 
 /// How credentials were obtained for a provider.
@@ -361,6 +400,18 @@ pub struct ProviderSnapshot {
     pub account_label: Option<String>,
     pub buckets: Vec<UsageBucket>,
     pub credits: Option<CreditsInfo>,
+    /// True when the provider explicitly reports requests are currently blocked / limit reached.
+    #[serde(default)]
+    pub is_throttled: bool,
+    /// Optional banked rate-limit reset credits (e.g. ChatGPT WHAM).
+    #[serde(default)]
+    pub reset_credits: Option<ResetCreditsInfo>,
+    /// Round-trip latency of the most recent fetch attempt in milliseconds.
+    #[serde(default)]
+    pub poll_latency_ms: Option<u64>,
+    /// When set and in the future, scheduled polling is paused (e.g. after HTTP 429).
+    #[serde(default)]
+    pub backoff_until: Option<DateTime<Utc>>,
     pub last_updated: Option<DateTime<Utc>>,
     pub last_error: Option<String>,
 }
@@ -376,6 +427,10 @@ impl ProviderSnapshot {
             account_label: None,
             buckets: Vec::new(),
             credits: None,
+            is_throttled: false,
+            reset_credits: None,
+            poll_latency_ms: None,
+            backoff_until: None,
             last_updated: None,
             last_error: None,
         }
@@ -568,5 +623,34 @@ mod tests {
         assert!((time_rem - 50.0).abs() < 1.0);
         let summary = b.pacing_summary(now).unwrap();
         assert!(summary.contains("Under pace"));
+    }
+
+    #[test]
+    fn reset_credits_formats_expiry_and_legacy_cache_deserializes() {
+        let now = Utc::now();
+        let rc = ResetCreditsInfo {
+            available_count: 2,
+            next_expires_at: Some(now + Duration::hours(50)),
+        };
+        let text = rc.summary_text(now);
+        assert!(text.contains("2 resets banked"));
+        assert!(text.contains("2d"));
+
+        // Older cache.json entries lack new fields; #[serde(default)] must keep them valid.
+        let legacy = r#"{
+          "provider": "claude",
+          "status": "Connected",
+          "auth_source": null,
+          "plan_name": "Subscription",
+          "account_label": null,
+          "buckets": [],
+          "credits": {"label": "Extra", "detail": "$1.00"},
+          "last_updated": null,
+          "last_error": null
+        }"#;
+        let snap: ProviderSnapshot = serde_json::from_str(legacy).unwrap();
+        assert!(!snap.is_throttled);
+        assert!(snap.reset_credits.is_none());
+        assert!(!snap.credits.unwrap().is_overage);
     }
 }

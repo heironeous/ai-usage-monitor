@@ -37,6 +37,10 @@ struct ClaudeCliFile {
     refresh_token: Option<String>,
     #[serde(rename = "expiresAt")]
     expires_at: Option<i64>,
+    #[serde(rename = "subscriptionType")]
+    subscription_type: Option<String>,
+    #[serde(rename = "rateLimitTier")]
+    rate_limit_tier: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -47,6 +51,60 @@ struct ClaudeCliOAuth {
     refresh_token: Option<String>,
     #[serde(rename = "expiresAt")]
     expires_at: Option<i64>,
+    #[serde(rename = "subscriptionType")]
+    subscription_type: Option<String>,
+    #[serde(rename = "rateLimitTier")]
+    rate_limit_tier: Option<String>,
+}
+
+/// Format Claude's `subscriptionType` and `rateLimitTier` into a concise HUD plan label.
+pub fn format_claude_tier(
+    subscription_type: Option<&str>,
+    rate_limit_tier: Option<&str>,
+) -> Option<String> {
+    if let Some(tier) = rate_limit_tier.map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = tier.to_lowercase();
+        if lower.contains("20x") {
+            return Some("Max 20x".to_string());
+        }
+        if lower.contains("5x") {
+            return Some("Max 5x".to_string());
+        }
+        if lower.contains("ultra") {
+            return Some("Ultra".to_string());
+        }
+        if lower.contains("max") {
+            return Some("Max".to_string());
+        }
+        if lower.contains("enterprise") {
+            return Some("Enterprise".to_string());
+        }
+        if lower.contains("team") {
+            return Some("Team".to_string());
+        }
+        if lower.contains("pro") {
+            return Some("Pro".to_string());
+        }
+    }
+
+    if let Some(sub) = subscription_type.map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = sub.to_lowercase();
+        return Some(match lower.as_str() {
+            "pro" | "claude_pro" => "Pro".to_string(),
+            "max" | "claude_max" => "Max".to_string(),
+            "ultra" => "Ultra".to_string(),
+            "team" | "claude_team" => "Team".to_string(),
+            "enterprise" | "claude_enterprise" => "Enterprise".to_string(),
+            "free" => "Free".to_string(),
+            _ => {
+                let mut chars = sub.chars();
+                let c = chars.next()?;
+                c.to_uppercase().collect::<String>() + chars.as_str()
+            }
+        });
+    }
+
+    None
 }
 
 #[derive(Debug, Deserialize)]
@@ -95,24 +153,40 @@ pub fn discover_all_credentials() -> Vec<ClaudeCredentials> {
                     if oauth.access_token.trim().is_empty() {
                         None
                     } else {
+                        let plan_label = format_claude_tier(
+                            oauth
+                                .subscription_type
+                                .as_deref()
+                                .or(parsed.subscription_type.as_deref()),
+                            oauth
+                                .rate_limit_tier
+                                .as_deref()
+                                .or(parsed.rate_limit_tier.as_deref()),
+                        );
                         Some(OAuthTokenRecord {
                             access_token: oauth.access_token,
                             refresh_token: oauth.refresh_token,
                             expires_at_ms: oauth.expires_at,
                             account_id: None,
                             account_label: None,
+                            plan_label,
                         })
                     }
                 } else if let Some(token) = parsed.access_token {
                     if token.trim().is_empty() {
                         None
                     } else {
+                        let plan_label = format_claude_tier(
+                            parsed.subscription_type.as_deref(),
+                            parsed.rate_limit_tier.as_deref(),
+                        );
                         Some(OAuthTokenRecord {
                             access_token: token,
                             refresh_token: parsed.refresh_token,
                             expires_at_ms: parsed.expires_at,
                             account_id: None,
                             account_label: None,
+                            plan_label,
                         })
                     }
                 } else {
@@ -235,6 +309,7 @@ pub async fn complete_browser_oauth(
         expires_at_ms,
         account_id: None,
         account_label: None,
+        plan_label: None,
     };
 
     let mut stored = config::load_stored_credentials();
@@ -284,6 +359,7 @@ pub async fn refresh_access_token(
         expires_at_ms,
         account_id: current.account_id.clone(),
         account_label: current.account_label.clone(),
+        plan_label: current.plan_label.clone(),
     };
 
     let mut stored = config::load_stored_credentials();
@@ -306,6 +382,7 @@ pub fn save_manual_token(token: &str) -> Result<()> {
         expires_at_ms: None,
         account_id: None,
         account_label: None,
+        plan_label: None,
     });
     config::save_stored_credentials(&stored)
 }
@@ -315,4 +392,26 @@ pub fn clear_stored_credentials() -> Result<()> {
     let mut stored = config::load_stored_credentials();
     stored.claude = None;
     config::save_stored_credentials(&stored)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_claude_tier;
+
+    #[test]
+    fn formats_claude_subscription_and_rate_limit_tiers() {
+        assert_eq!(
+            format_claude_tier(Some("max"), Some("default_claude_max_20x")).as_deref(),
+            Some("Max 20x")
+        );
+        assert_eq!(
+            format_claude_tier(Some("max"), Some("default_claude_max_5x")).as_deref(),
+            Some("Max 5x")
+        );
+        assert_eq!(
+            format_claude_tier(Some("pro"), Some("default_claude_ai")).as_deref(),
+            Some("Pro")
+        );
+        assert_eq!(format_claude_tier(None, None), None);
+    }
 }

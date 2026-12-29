@@ -5,10 +5,12 @@ pub mod claude;
 use crate::config::AppConfig;
 use crate::history::{UsageHistory, UsageSample};
 use crate::models::{
-    AuthSource, CreditsInfo, ProviderId, ProviderSnapshot, ProviderStatus, UsageBucket, WindowKind,
+    AuthSource, CreditsInfo, ProviderId, ProviderSnapshot, ProviderStatus, ResetCreditsInfo,
+    UsageBucket, WindowKind,
 };
 use chrono::{Duration, Utc};
 use reqwest::Client;
+use std::time::Instant;
 
 /// Truncate to at most `max` bytes without splitting a multi-byte character.
 /// (A plain `&s[..max]` panics mid-character, and release builds abort on panic.)
@@ -36,16 +38,29 @@ pub async fn fetch_provider(
         return ProviderSnapshot::with_status(provider, ProviderStatus::Disabled);
     }
 
-    let snapshot = match provider {
+    let started = Instant::now();
+    let mut snapshot = match provider {
         ProviderId::Antigravity => {
-            antigravity::fetch(config.providers.agy_binary_path.as_deref()).await
+            antigravity::fetch(
+                config.providers.agy_binary_path.as_deref(),
+                config.providers.include_agy_partner_pool,
+            )
+            .await
         }
         ProviderId::Claude => claude::fetch(client).await,
         ProviderId::ChatGpt => chatgpt::fetch(client).await,
     };
+    let elapsed_ms = started.elapsed().as_millis() as u64;
 
     if config.demo_mode && matches!(snapshot.status, ProviderStatus::AuthRequired(_)) {
         return demo_snapshot(provider);
+    }
+
+    if !matches!(
+        snapshot.status,
+        ProviderStatus::AuthRequired(_) | ProviderStatus::Disabled
+    ) {
+        snapshot.poll_latency_ms = Some(elapsed_ms);
     }
 
     snapshot
@@ -78,6 +93,10 @@ pub fn demo_snapshot(provider: ProviderId) -> ProviderSnapshot {
                 ),
             ],
             credits: None,
+            is_throttled: false,
+            reset_credits: None,
+            poll_latency_ms: Some(340),
+            backoff_until: None,
             last_updated: Some(now),
             last_error: None,
         },
@@ -85,8 +104,8 @@ pub fn demo_snapshot(provider: ProviderId) -> ProviderSnapshot {
             provider,
             status: ProviderStatus::Connected,
             auth_source: Some(AuthSource::Demo),
-            plan_name: Some("Claude Max (Demo)".to_string()),
-            account_label: None,
+            plan_name: Some("Max 5x (Demo)".to_string()),
+            account_label: Some("demo@anthropic.example".to_string()),
             buckets: vec![
                 UsageBucket::from_used_percent(
                     "5-Hour Session",
@@ -111,6 +130,10 @@ pub fn demo_snapshot(provider: ProviderId) -> ProviderSnapshot {
                 ),
             ],
             credits: None,
+            is_throttled: false,
+            reset_credits: None,
+            poll_latency_ms: Some(210),
+            backoff_until: None,
             last_updated: Some(now),
             last_error: None,
         },
@@ -146,7 +169,16 @@ pub fn demo_snapshot(provider: ProviderId) -> ProviderSnapshot {
             credits: Some(CreditsInfo {
                 label: "Extra Credits".to_string(),
                 detail: "$12.50 available".to_string(),
+                used_percent: None,
+                is_overage: false,
             }),
+            is_throttled: false,
+            reset_credits: Some(ResetCreditsInfo {
+                available_count: 2,
+                next_expires_at: Some(now + Duration::hours(82)),
+            }),
+            poll_latency_ms: Some(185),
+            backoff_until: None,
             last_updated: Some(now),
             last_error: None,
         },

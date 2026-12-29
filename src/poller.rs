@@ -285,7 +285,8 @@ pub fn spawn_background_runtime(
                                 || new_cfg.providers.antigravity_enabled != config.providers.antigravity_enabled
                                 || new_cfg.providers.claude_enabled != config.providers.claude_enabled
                                 || new_cfg.providers.chatgpt_enabled != config.providers.chatgpt_enabled
-                                || new_cfg.providers.agy_binary_path != config.providers.agy_binary_path;
+                                || new_cfg.providers.agy_binary_path != config.providers.agy_binary_path
+                                || new_cfg.providers.include_agy_partner_pool != config.providers.include_agy_partner_pool;
 
                             config = new_cfg;
                             interval_secs = config.refresh_interval_secs.clamp(10, 86_400);
@@ -416,8 +417,8 @@ impl Refresher {
         alert_tracker: Option<&mut AlertTracker>,
     ) {
         self.mark_refreshing();
-        let incoming = providers::fetch_provider(&self.client, provider, config).await;
-        update_claude_backoff(&incoming, claude_backoff_until);
+        let mut incoming = providers::fetch_provider(&self.client, provider, config).await;
+        update_claude_backoff(&mut incoming, claude_backoff_until);
         self.publish(config, vec![incoming], None, alert_tracker);
     }
 
@@ -433,7 +434,7 @@ impl Refresher {
         let skip_claude = !force && claude_backoff_until.is_some_and(|until| Instant::now() < until);
 
         let fetch = |provider| providers::fetch_provider(&self.client, provider, config);
-        let (antigravity, claude, chatgpt) = tokio::join!(
+        let (antigravity, mut claude, chatgpt) = tokio::join!(
             fetch(ProviderId::Antigravity),
             async {
                 if skip_claude {
@@ -444,7 +445,7 @@ impl Refresher {
             },
             fetch(ProviderId::ChatGpt),
         );
-        if let Some(snap) = &claude {
+        if let Some(snap) = claude.as_mut() {
             update_claude_backoff(snap, claude_backoff_until);
         }
 
@@ -529,16 +530,20 @@ impl Refresher {
 }
 
 /// Pause scheduled Claude polling for 5 minutes after an HTTP 429; any non-error clears the pause.
-fn update_claude_backoff(snap: &ProviderSnapshot, backoff_until: &mut Option<Instant>) {
+fn update_claude_backoff(snap: &mut ProviderSnapshot, backoff_until: &mut Option<Instant>) {
     if snap.provider != ProviderId::Claude {
         return;
     }
     match &snap.status {
         ProviderStatus::Error(msg) if msg.contains("429") => {
             *backoff_until = Some(Instant::now() + Duration::from_secs(300));
+            snap.backoff_until = Some(Utc::now() + ChronoDuration::seconds(300));
         }
         ProviderStatus::Error(_) => {}
-        _ => *backoff_until = None,
+        _ => {
+            *backoff_until = None;
+            snap.backoff_until = None;
+        }
     }
 }
 
@@ -590,6 +595,12 @@ fn apply_provider_update(
     if matches!(incoming.status, ProviderStatus::Error(_)) && !existing.buckets.is_empty() {
         existing.status = incoming.status;
         existing.last_error = incoming.last_error;
+        if incoming.poll_latency_ms.is_some() {
+            existing.poll_latency_ms = incoming.poll_latency_ms;
+        }
+        if incoming.backoff_until.is_some() {
+            existing.backoff_until = incoming.backoff_until;
+        }
     } else {
         *existing = incoming;
     }
@@ -665,15 +676,24 @@ mod tests {
         let rate_limited = || ProviderStatus::Error("HTTP 429".to_string());
         let mut backoff = None;
 
-        update_claude_backoff(&snap(ProviderId::ChatGpt, rate_limited()), &mut backoff);
+        let mut gpt = snap(ProviderId::ChatGpt, rate_limited());
+        update_claude_backoff(&mut gpt, &mut backoff);
         assert!(backoff.is_none());
-        update_claude_backoff(&snap(ProviderId::Claude, rate_limited()), &mut backoff);
+        assert!(gpt.backoff_until.is_none());
+
+        let mut cld_429 = snap(ProviderId::Claude, rate_limited());
+        update_claude_backoff(&mut cld_429, &mut backoff);
         assert!(backoff.is_some());
-        let offline = ProviderStatus::Error("offline".to_string());
-        update_claude_backoff(&snap(ProviderId::Claude, offline), &mut backoff);
+        assert!(cld_429.backoff_until.is_some());
+
+        let mut cld_offline = snap(ProviderId::Claude, ProviderStatus::Error("offline".to_string()));
+        update_claude_backoff(&mut cld_offline, &mut backoff);
         assert!(backoff.is_some());
-        update_claude_backoff(&snap(ProviderId::Claude, ProviderStatus::Connected), &mut backoff);
+
+        let mut cld_ok = snap(ProviderId::Claude, ProviderStatus::Connected);
+        update_claude_backoff(&mut cld_ok, &mut backoff);
         assert!(backoff.is_none());
+        assert!(cld_ok.backoff_until.is_none());
     }
 
     #[test]

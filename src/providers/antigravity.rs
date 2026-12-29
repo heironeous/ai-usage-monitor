@@ -47,7 +47,7 @@ struct AgyBucket {
     resets_at: Option<String>,
 }
 
-pub async fn fetch(custom_binary: Option<&str>) -> ProviderSnapshot {
+pub async fn fetch(custom_binary: Option<&str>, include_partner_pool: bool) -> ProviderSnapshot {
     let Some(binary) = find_agy_binary(custom_binary) else {
         return ProviderSnapshot::auth_required(ProviderId::Antigravity, "Antigravity CLI (`agy`) not found. Install `agy` and run `agy login` (or set binary path in Settings).");
     };
@@ -96,13 +96,17 @@ pub async fn fetch(custom_binary: Option<&str>) -> ProviderSnapshot {
         return error_snapshot(msg);
     }
 
-    match parse_agy_usage_json(&stdout, binary.display().to_string()) {
+    match parse_agy_usage_json(&stdout, binary.display().to_string(), include_partner_pool) {
         Ok(snapshot) => snapshot,
         Err(err) => error_snapshot(err),
     }
 }
 
-pub fn parse_agy_usage_json(raw: &str, binary_display: String) -> Result<ProviderSnapshot, String> {
+pub fn parse_agy_usage_json(
+    raw: &str,
+    binary_display: String,
+    include_partner_pool: bool,
+) -> Result<ProviderSnapshot, String> {
     // Some CLI builds print log lines before JSON; locate the first `{`.
     let json_slice = raw
         .find('{')
@@ -138,13 +142,18 @@ pub fn parse_agy_usage_json(raw: &str, binary_display: String) -> Result<Provide
 
     let mut buckets = Vec::new();
     for group in groups {
-        if is_third_party_partner_group(&group) {
+        let is_partner = is_third_party_partner_group(&group);
+        if is_partner && !include_partner_pool {
             continue;
         }
-        let group_title = short_group_name(
-            group.id.as_deref(),
-            group.name.as_deref().or(group.description.as_deref()),
-        );
+        let group_title = if is_partner {
+            "Partner".to_string()
+        } else {
+            short_group_name(
+                group.id.as_deref(),
+                group.name.as_deref().or(group.description.as_deref()),
+            )
+        };
         for b in group.buckets.unwrap_or_default() {
             let bucket_id = b.id.as_deref().or(b.label.as_deref()).unwrap_or("quota");
             let window = parse_window_kind(bucket_id);
@@ -193,6 +202,10 @@ pub fn parse_agy_usage_json(raw: &str, binary_display: String) -> Result<Provide
         account_label,
         buckets,
         credits: None,
+        is_throttled: false,
+        reset_credits: None,
+        poll_latency_ms: None,
+        backoff_until: None,
         last_updated: Some(Utc::now()),
         last_error: None,
     })
@@ -305,12 +318,16 @@ mod tests {
           }
         }"#;
 
-        let snap = parse_agy_usage_json(sample, "agy".to_string()).unwrap();
+        let snap = parse_agy_usage_json(sample, "agy".to_string(), false).unwrap();
         assert_eq!(snap.status, ProviderStatus::Connected);
-        // Third-party ("Claude & GPT models") group should be filtered out.
+        // Third-party ("Claude & GPT models") group should be filtered out by default.
         assert_eq!(snap.buckets.len(), 2);
         assert_eq!(snap.buckets[0].window, WindowKind::FiveHour);
         assert!((snap.buckets[0].remaining_percent - 94.63).abs() < 0.05);
         assert_eq!(snap.buckets[1].window, WindowKind::Weekly);
+
+        let snap_with_partner = parse_agy_usage_json(sample, "agy".to_string(), true).unwrap();
+        assert_eq!(snap_with_partner.buckets.len(), 3);
+        assert_eq!(snap_with_partner.buckets[2].label, "Partner · 5-Hour");
     }
 }

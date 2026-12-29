@@ -251,8 +251,11 @@ fn render_compact_card(
         .min_remaining_percent()
         .map(|m| m <= low_threshold)
         .unwrap_or(false);
-    let border_col = if is_low {
+    let is_overage = snap.credits.as_ref().is_some_and(|c| c.is_overage);
+    let border_col = if snap.is_throttled || is_low {
         Color32::from_rgba_unmultiplied(248, 113, 113, 185)
+    } else if is_overage {
+        Color32::from_rgba_unmultiplied(251, 191, 36, 175)
     } else {
         Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 60)
     };
@@ -278,13 +281,43 @@ fn render_compact_card(
                     .color(palette.text_primary),
             );
 
-            if is_low {
+            if snap.is_throttled {
+                badge(
+                    ui,
+                    "THROTTLED",
+                    Color32::from_rgba_unmultiplied(239, 68, 68, 72),
+                    Color32::from_rgb(254, 202, 202),
+                );
+            } else if is_low {
                 badge(
                     ui,
                     "LOW",
                     Color32::from_rgba_unmultiplied(239, 68, 68, 58),
                     Color32::from_rgb(252, 165, 165),
                 );
+            }
+
+            if is_overage {
+                badge(
+                    ui,
+                    "OVERAGE",
+                    Color32::from_rgba_unmultiplied(245, 158, 11, 58),
+                    Color32::from_rgb(253, 224, 71),
+                );
+            }
+
+            if let Some(until) = snap.backoff_until {
+                let rem_secs = until.signed_duration_since(now).num_seconds();
+                if rem_secs > 0 {
+                    let mut buf = StackStr::<20>::new();
+                    let _ = write!(buf, "429 {}m {:02}s", rem_secs / 60, rem_secs % 60);
+                    badge(
+                        ui,
+                        buf.as_str(),
+                        Color32::from_rgba_unmultiplied(245, 158, 11, 48),
+                        Color32::from_rgb(252, 211, 77),
+                    );
+                }
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -412,12 +445,15 @@ fn render_expanded_card(
         .min_remaining_percent()
         .map(|m| m <= low_threshold)
         .unwrap_or(false);
+    let is_overage = snap.credits.as_ref().is_some_and(|c| c.is_overage);
     let is_stale = snap
         .last_updated
         .map(|ts| now.signed_duration_since(ts).num_seconds() > stale_after_secs)
         .unwrap_or(false);
-    let border_col = if is_low {
+    let border_col = if snap.is_throttled || is_low {
         Color32::from_rgba_unmultiplied(248, 113, 113, 185)
+    } else if is_overage {
+        Color32::from_rgba_unmultiplied(251, 191, 36, 175)
     } else {
         Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 72)
     };
@@ -476,13 +512,60 @@ fn render_expanded_card(
                 );
             }
 
-            if is_low {
+            if snap.is_throttled {
+                badge(
+                    ui,
+                    "THROTTLED",
+                    Color32::from_rgba_unmultiplied(239, 68, 68, 72),
+                    Color32::from_rgb(254, 202, 202),
+                )
+                .on_hover_text("Provider reports rate limit reached (requests currently blocked)");
+            } else if is_low {
                 badge(
                     ui,
                     "LOW",
                     Color32::from_rgba_unmultiplied(239, 68, 68, 60),
                     Color32::from_rgb(252, 165, 165),
                 );
+            }
+
+            if is_overage {
+                badge(
+                    ui,
+                    "OVERAGE",
+                    Color32::from_rgba_unmultiplied(245, 158, 11, 58),
+                    Color32::from_rgb(253, 224, 71),
+                )
+                .on_hover_text("Spending paid extra-usage credits beyond included subscription quota");
+            }
+
+            if let Some(until) = snap.backoff_until {
+                let rem_secs = until.signed_duration_since(now).num_seconds();
+                if rem_secs > 0 {
+                    let mut buf = StackStr::<20>::new();
+                    let _ = write!(buf, "Retry {}m {:02}s", rem_secs / 60, rem_secs % 60);
+                    badge(
+                        ui,
+                        buf.as_str(),
+                        Color32::from_rgba_unmultiplied(245, 158, 11, 48),
+                        Color32::from_rgb(252, 211, 77),
+                    )
+                    .on_hover_text("Backing off scheduled polls after HTTP 429 (click Refresh to retry now)");
+                }
+            }
+
+            if let Some(ms) = snap.poll_latency_ms
+                && ms >= 2500
+            {
+                let mut lat_buf = StackStr::<12>::new();
+                let _ = write!(lat_buf, "{:.1}s", ms as f64 / 1000.0);
+                badge(
+                    ui,
+                    lat_buf.as_str(),
+                    Color32::from_rgba_unmultiplied(245, 158, 11, 36),
+                    Color32::from_rgb(252, 211, 77),
+                )
+                .on_hover_text(format!("Slow provider response ({ms} ms)"));
             }
 
             if is_stale {
@@ -541,18 +624,21 @@ fn render_expanded_card(
                         palette.text_muted,
                     )
                     .on_hover_ui(|ui| {
-                        let tip = match (&snap.account_label, snap.last_updated) {
-                            (Some(acct), Some(ts)) => format!(
-                                "{acct} · updated {}",
-                                ts.with_timezone(&Local).format("%H:%M:%S")
-                            ),
-                            (Some(acct), None) => acct.clone(),
-                            (None, Some(ts)) => {
-                                format!("Updated {}", ts.with_timezone(&Local).format("%H:%M:%S"))
-                            }
-                            (None, None) => "Connected".to_string(),
-                        };
-                        ui.label(tip);
+                        let mut parts = Vec::new();
+                        if let Some(acct) = &snap.account_label {
+                            parts.push(acct.clone());
+                        }
+                        if let Some(ts) = snap.last_updated {
+                            parts.push(format!("updated {}", ts.with_timezone(&Local).format("%H:%M:%S")));
+                        }
+                        if let Some(ms) = snap.poll_latency_ms {
+                            parts.push(format!("{ms} ms"));
+                        }
+                        if parts.is_empty() {
+                            ui.label("Connected");
+                        } else {
+                            ui.label(parts.join(" · "));
+                        }
                     });
                 }
             });
@@ -640,7 +726,41 @@ fn render_expanded_card(
                             egui::RichText::new(&credits.detail)
                                 .size(10.5)
                                 .strong()
-                                .color(palette.text_primary),
+                                .color(if credits.is_overage {
+                                    Color32::from_rgb(253, 224, 71)
+                                } else {
+                                    palette.text_primary
+                                }),
+                        );
+                    });
+                    if let Some(used_pct) = credits.used_percent {
+                        ui.add_space(2.0);
+                        let overage_col = if used_pct >= 80.0 {
+                            Color32::from_rgb(248, 113, 113)
+                        } else {
+                            Color32::from_rgb(251, 191, 36)
+                        };
+                        let w = ui.available_width();
+                        draw_usage_bar(ui, w, 5.0, used_pct.clamp(0.0, 100.0), None, overage_col)
+                            .on_hover_text(format!("{:.0}% of extra-usage budget spent", used_pct));
+                    }
+                }
+
+                if let Some(rc) = &snap.reset_credits
+                    && rc.available_count > 0
+                {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("Reset credits:")
+                                .size(10.0)
+                                .color(palette.text_muted),
+                        );
+                        ui.label(
+                            egui::RichText::new(rc.summary_text(now))
+                                .size(10.0)
+                                .strong()
+                                .color(Color32::from_rgb(125, 211, 252)),
                         );
                     });
                 }
