@@ -391,25 +391,170 @@ build_deb() {
     return 0
 }
 
-build_rpm() {
-    local strict="$1"
-    if ! cargo generate-rpm --version >/dev/null 2>&1; then
-        if [[ "$strict" == true ]]; then
-            err "cargo-generate-rpm is required for .rpm packaging. Install it with: cargo install cargo-generate-rpm"
+build_rpm_with_rpmbuild() {
+    local pkg_name pkg_version pkg_desc pkg_license
+    pkg_name="$(toml_section_value "package" "name")"
+    pkg_version="$(toml_section_value "package" "version")"
+    pkg_desc="$(toml_section_value "package" "description")"
+    pkg_license="$(toml_section_value "package" "license")"
+
+    pkg_name="${pkg_name:-ai-usage-monitor}"
+    pkg_version="${pkg_version:-0.1.0}"
+    pkg_desc="${pkg_desc:-AI Usage Monitor}"
+    pkg_license="${pkg_license:-MIT}"
+
+    local rpm_version="${pkg_version//-/~}"
+    local rpm_desc="${pkg_desc//%/%%}"
+
+    local target_override=""
+    if command -v rpm >/dev/null 2>&1; then
+        local detected_rpm_arch
+        detected_rpm_arch="$(rpm --eval '%{_target_cpu}' 2>/dev/null || true)"
+        case "$detected_rpm_arch" in
+            amd64) target_override="x86_64" ;;
+            arm64) target_override="aarch64" ;;
+        esac
+    fi
+
+    local rpm_out_dir="$PROJECT_ROOT/target/generate-rpm"
+    mkdir -p "$rpm_out_dir"
+
+    local top_dir
+    top_dir="$(mktemp -d)"
+    (
+        trap 'rm -rf "$top_dir"' EXIT
+        mkdir -p "$top_dir/BUILD" \
+                 "$top_dir/BUILDROOT" \
+                 "$top_dir/RPMS" \
+                 "$top_dir/SOURCES" \
+                 "$top_dir/SPECS" \
+                 "$top_dir/SRPMS"
+
+        install -m 0755 "$BUILT_BIN" "$top_dir/SOURCES/$pkg_name"
+        install -m 0644 "$PROJECT_ROOT/packaging/ai-usage-monitor.desktop" \
+                "$top_dir/SOURCES/ai-usage-monitor.desktop"
+
+        local spec_file="$top_dir/SPECS/${pkg_name}.spec"
+        cat > "$spec_file" <<EOF
+%global debug_package %{nil}
+%global _build_id_links none
+%global __os_install_post %{nil}
+
+Name:           $pkg_name
+Version:        $rpm_version
+Release:        1
+Summary:        $rpm_desc
+License:        $pkg_license
+Group:          Applications/System
+
+%description
+$rpm_desc
+
+%install
+mkdir -p "%{buildroot}/usr/bin"
+mkdir -p "%{buildroot}/usr/share/applications"
+install -m 0755 "%{_sourcedir}/$pkg_name" "%{buildroot}/usr/bin/$pkg_name"
+install -m 0644 "%{_sourcedir}/ai-usage-monitor.desktop" "%{buildroot}/usr/share/applications/ai-usage-monitor.desktop"
+
+%files
+%defattr(-,root,root,-)
+%attr(0755,root,root) /usr/bin/$pkg_name
+%attr(0644,root,root) /usr/share/applications/ai-usage-monitor.desktop
+EOF
+
+        local rpmbuild_args=(
+            -bb
+            --define "_topdir $top_dir"
+        )
+        if [[ -n "$target_override" ]]; then
+            rpmbuild_args+=(--target "$target_override")
+        fi
+        rpmbuild_args+=("$spec_file")
+
+        local rpm_log="$top_dir/rpmbuild.log"
+        if ! rpmbuild "${rpmbuild_args[@]}" >"$rpm_log" 2>&1; then
+            cat "$rpm_log" >&2
+            err "rpmbuild failed while creating .rpm package."
             exit 1
         fi
-        warn "Skipping .rpm package: 'cargo-generate-rpm' is not installed (run: cargo install cargo-generate-rpm)."
+
+        local built_rpm
+        built_rpm="$(find "$top_dir/RPMS" -type f -name '*.rpm' | head -n 1 || true)"
+        if [[ -z "$built_rpm" ]]; then
+            err "rpmbuild completed but no .rpm file was found under $top_dir/RPMS"
+            exit 1
+        fi
+
+        cp -f "$built_rpm" "$rpm_out_dir/"
+        cp -f "$built_rpm" "$DIST_DIR/"
+        ok "Created .rpm package: $DIST_DIR/$(basename "$built_rpm")"
+    )
+}
+
+build_rpm_with_builtin() {
+    local pkg_name pkg_version pkg_desc pkg_license rpm_arch
+    pkg_name="$(toml_section_value "package" "name")"
+    pkg_version="$(toml_section_value "package" "version")"
+    pkg_desc="$(toml_section_value "package" "description")"
+    pkg_license="$(toml_section_value "package" "license")"
+
+    pkg_name="${pkg_name:-ai-usage-monitor}"
+    pkg_version="${pkg_version:-0.1.0}"
+    pkg_desc="${pkg_desc:-AI Usage Monitor}"
+    pkg_license="${pkg_license:-MIT}"
+
+    case "$(uname -m)" in
+        x86_64|amd64)        rpm_arch="x86_64" ;;
+        aarch64|arm64)       rpm_arch="aarch64" ;;
+        armv7l)              rpm_arch="armv7hl" ;;
+        i386|i486|i586|i686) rpm_arch="i686" ;;
+        *)                   rpm_arch="$(uname -m)" ;;
+    esac
+
+    local rpm_version="${pkg_version//-/~}"
+    local rpm_out_dir="$PROJECT_ROOT/target/generate-rpm"
+    mkdir -p "$rpm_out_dir"
+    local rpm_file="$rpm_out_dir/${pkg_name}-${rpm_version}-1.${rpm_arch}.rpm"
+
+    cargo run --locked -p rpm-builder -- \
+        --name "$pkg_name" \
+        --version "$rpm_version" \
+        --release "1" \
+        --license "$pkg_license" \
+        --arch "$rpm_arch" \
+        --summary "$pkg_desc" \
+        --description "$pkg_desc" \
+        --bin "$BUILT_BIN" \
+        --desktop "$PROJECT_ROOT/packaging/ai-usage-monitor.desktop" \
+        --output "$rpm_file" \
+        --auto-req
+
+    cp -f "$rpm_file" "$DIST_DIR/"
+    ok "Created .rpm package: $DIST_DIR/$(basename "$rpm_file")"
+}
+
+build_rpm() {
+    local _strict="$1"
+    if cargo generate-rpm --version >/dev/null 2>&1; then
+        info "==> Packaging .rpm (via cargo-generate-rpm)..."
+        cargo generate-rpm
+        local latest_rpm
+        latest_rpm="$(ls -t "$PROJECT_ROOT"/target/generate-rpm/*.rpm 2>/dev/null | head -n 1 || true)"
+        if [[ -n "$latest_rpm" ]]; then
+            cp -f "$latest_rpm" "$DIST_DIR/"
+            ok "Created .rpm package: $DIST_DIR/$(basename "$latest_rpm")"
+        fi
         return 0
     fi
 
-    info "==> Packaging .rpm..."
-    cargo generate-rpm
-    local latest_rpm
-    latest_rpm="$(ls -t "$PROJECT_ROOT"/target/generate-rpm/*.rpm 2>/dev/null | head -n 1 || true)"
-    if [[ -n "$latest_rpm" ]]; then
-        cp -f "$latest_rpm" "$DIST_DIR/"
-        ok "Created .rpm package: $DIST_DIR/$(basename "$latest_rpm")"
+    if command -v rpmbuild >/dev/null 2>&1; then
+        info "==> Packaging .rpm (via rpmbuild)..."
+        build_rpm_with_rpmbuild
+        return 0
     fi
+
+    info "==> Packaging .rpm (via bundled rpm-builder)..."
+    build_rpm_with_builtin
 }
 
 case "$PACKAGE_MODE" in
