@@ -8,6 +8,7 @@ use crate::models::{
 use crate::notify::{self, AlertTracker};
 use crate::providers;
 use crate::status;
+use crate::telemetry;
 use crate::tray::{TrayAction, TrayUpdate, TrayUpdateSender};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use reqwest::Client;
@@ -233,10 +234,14 @@ pub fn spawn_background_runtime(
         if config.show_provider_status {
             refresher.spawn_status_refresh();
         }
+        if config.show_local_telemetry {
+            refresher.spawn_telemetry_refresh(config.providers.agy_binary_path.clone());
+        }
         refresher.refresh_all(&config, &mut claude_backoff_until, &mut alert_tracker, true).await;
 
         let mut last_poll_wall: DateTime<Utc> = Utc::now();
         let mut last_status_poll_wall: DateTime<Utc> = Utc::now();
+        let mut last_telemetry_poll_wall: DateTime<Utc> = Utc::now();
         let mut last_forced = Instant::now();
         let mut heartbeat = tokio::time::interval(Duration::from_secs(5));
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -250,6 +255,12 @@ pub fn spawn_background_runtime(
                     {
                         refresher.spawn_status_refresh();
                         last_status_poll_wall = now_wall;
+                    }
+                    if config.show_local_telemetry
+                        && now_wall.signed_duration_since(last_telemetry_poll_wall).num_seconds() >= 20
+                    {
+                        refresher.spawn_telemetry_refresh(config.providers.agy_binary_path.clone());
+                        last_telemetry_poll_wall = now_wall;
                     }
                     // Check wall-clock elapsed time so waking from OS sleep/hibernation
                     // triggers an immediate refresh rather than waiting on a paused monotonic timer.
@@ -284,6 +295,10 @@ pub fn spawn_background_runtime(
                                 refresher.spawn_status_refresh();
                                 last_status_poll_wall = Utc::now();
                             }
+                            if config.show_local_telemetry {
+                                refresher.spawn_telemetry_refresh(config.providers.agy_binary_path.clone());
+                                last_telemetry_poll_wall = Utc::now();
+                            }
                             refresher.refresh_all(&config, &mut claude_backoff_until, &mut alert_tracker, true).await;
                             last_poll_wall = Utc::now();
                             last_forced = Instant::now();
@@ -304,6 +319,7 @@ pub fn spawn_background_runtime(
                                 || new_cfg.providers.include_agy_partner_pool != config.providers.include_agy_partner_pool;
 
                             let status_toggled = new_cfg.show_provider_status != config.show_provider_status;
+                            let telemetry_toggled = new_cfg.show_local_telemetry != config.show_local_telemetry;
 
                             config = new_cfg;
                             interval_secs = config.refresh_interval_secs.clamp(10, 86_400);
@@ -315,6 +331,16 @@ pub fn spawn_background_runtime(
                                 } else {
                                     mutate_dashboard_state(&state, |guard| {
                                         guard.health = [None, None, None];
+                                    });
+                                }
+                            }
+                            if telemetry_toggled {
+                                if config.show_local_telemetry {
+                                    refresher.spawn_telemetry_refresh(config.providers.agy_binary_path.clone());
+                                    last_telemetry_poll_wall = Utc::now();
+                                } else {
+                                    mutate_dashboard_state(&state, |guard| {
+                                        guard.telemetry = Default::default();
                                     });
                                 }
                             }
@@ -505,6 +531,26 @@ impl Refresher {
                 }
             });
             repaint.request_repaint();
+        });
+    }
+
+    /// Collect local CLI telemetry (tokens, cache %, context %, active agents) without blocking polls.
+    fn spawn_telemetry_refresh(&self, custom_agy_binary: Option<String>) {
+        let state = self.state.clone();
+        let repaint = self.repaint.clone();
+        tokio::spawn(async move {
+            let incoming = telemetry::collect_all(custom_agy_binary).await;
+            let changed = mutate_dashboard_state(&state, |guard| {
+                if guard.telemetry != incoming {
+                    guard.telemetry = incoming;
+                    true
+                } else {
+                    false
+                }
+            });
+            if changed {
+                repaint.request_repaint();
+            }
         });
     }
 

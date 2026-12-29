@@ -73,6 +73,8 @@ pub struct AppConfig {
     pub show_best_headroom: bool,
     /// Poll public provider status pages and display incident badges in the HUD.
     pub show_provider_status: bool,
+    /// Read local CLI session logs (Claude Code, Codex, Antigravity) for tokens, cache %, context %, and active agents.
+    pub show_local_telemetry: bool,
     /// Smoothly brighten overlay opacity while hovered for effortless reading.
     pub hover_brighten: bool,
     /// Enable the system-wide Ctrl+Alt+U hotkey (Windows) to toggle the overlay.
@@ -128,6 +130,7 @@ impl Default for AppConfig {
             show_sparklines: true,
             show_best_headroom: true,
             show_provider_status: true,
+            show_local_telemetry: true,
             hover_brighten: true,
             global_hotkey_enabled: true,
             theme: OverlayTheme::Obsidian,

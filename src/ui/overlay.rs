@@ -5,6 +5,7 @@ use crate::models::{
 };
 use crate::poller::PollerCommand;
 use crate::status::{IncidentLevel, ProviderHealth};
+use crate::telemetry::ProviderTelemetry;
 use crate::ui::icons;
 use crate::ui::{
     provider_accent_color, remaining_bar_color, theme_palette, ThemePalette, UsageMonitorApp,
@@ -64,11 +65,17 @@ pub fn render(app: &mut UsageMonitorApp, _ctx: &egui::Context, ui: &mut egui::Ui
                     } else {
                         None
                     };
+                    let telemetry = if app.config.show_local_telemetry {
+                        Some(snapshot_state.telemetry_for(provider_snap.provider))
+                    } else {
+                        None
+                    };
                     if app.config.compact_mode {
                         render_compact_card(
                             ui,
                             provider_snap,
                             health,
+                            telemetry,
                             &snapshot_state.history,
                             now,
                             now_local,
@@ -82,6 +89,7 @@ pub fn render(app: &mut UsageMonitorApp, _ctx: &egui::Context, ui: &mut egui::Ui
                             ui,
                             provider_snap,
                             health,
+                            telemetry,
                             &snapshot_state.history,
                             now,
                             now_local,
@@ -248,6 +256,7 @@ fn render_compact_card(
     ui: &mut egui::Ui,
     snap: &ProviderSnapshot,
     health: Option<&ProviderHealth>,
+    telemetry: Option<&ProviderTelemetry>,
     history: &UsageHistory,
     now: DateTime<Utc>,
     now_local: DateTime<Local>,
@@ -295,6 +304,10 @@ fn render_compact_card(
                 && h.level.is_incident()
             {
                 render_health_indicator(ui, h, true);
+            }
+
+            if let Some(tel) = telemetry {
+                render_activity_pills(ui, tel, true);
             }
 
             if snap.is_throttled {
@@ -444,6 +457,7 @@ fn render_expanded_card(
     ui: &mut egui::Ui,
     snap: &ProviderSnapshot,
     health: Option<&ProviderHealth>,
+    telemetry: Option<&ProviderTelemetry>,
     history: &UsageHistory,
     now: DateTime<Utc>,
     now_local: DateTime<Local>,
@@ -532,6 +546,10 @@ fn render_expanded_card(
 
             if let Some(h) = health {
                 render_health_indicator(ui, h, false);
+            }
+
+            if let Some(tel) = telemetry {
+                render_activity_pills(ui, tel, false);
             }
 
             if snap.is_throttled {
@@ -785,6 +803,13 @@ fn render_expanded_card(
                                 .color(Color32::from_rgb(125, 211, 252)),
                         );
                     });
+                }
+
+                if let Some(tel) = telemetry
+                    && (tel.today_total_tokens() > 0 || tel.active_context_percent.is_some())
+                {
+                    ui.add_space(5.0);
+                    render_telemetry_strip(ui, tel, palette);
                 }
 
                 if let Some(err) = &snap.last_error {
@@ -1251,5 +1276,165 @@ fn render_health_indicator(ui: &mut egui::Ui, health: &ProviderHealth, compact: 
             "{}\nChecked {} · click to open status page",
             health.description, checked
         ));
+    });
+}
+
+fn render_activity_pills(ui: &mut egui::Ui, tel: &ProviderTelemetry, compact: bool) {
+    if tel.active_sessions > 0 {
+        let mut buf = StackStr::<16>::new();
+        if compact {
+            let _ = write!(buf, "{}●", tel.active_sessions);
+        } else {
+            let _ = write!(buf, "{} active", tel.active_sessions);
+        }
+        badge(
+            ui,
+            buf.as_str(),
+            Color32::from_rgba_unmultiplied(16, 185, 129, 44),
+            Color32::from_rgb(110, 231, 183),
+        )
+        .on_hover_text(format!(
+            "{} local CLI session(s) actively running",
+            tel.active_sessions
+        ));
+    }
+    if tel.waiting_sessions > 0 {
+        let mut buf = StackStr::<16>::new();
+        if compact {
+            let _ = write!(buf, "{}?", tel.waiting_sessions);
+        } else {
+            let _ = write!(buf, "{} waiting", tel.waiting_sessions);
+        }
+        badge(
+            ui,
+            buf.as_str(),
+            Color32::from_rgba_unmultiplied(245, 158, 11, 48),
+            Color32::from_rgb(253, 224, 71),
+        )
+        .on_hover_text(format!(
+            "{} local CLI session(s) awaiting your input or tool approval",
+            tel.waiting_sessions
+        ));
+    }
+}
+
+fn render_telemetry_strip(
+    ui: &mut egui::Ui,
+    tel: &ProviderTelemetry,
+    palette: ThemePalette,
+) {
+    let total = tel.today_total_tokens();
+    let row = egui::Frame::NONE
+        .fill(Color32::from_rgba_unmultiplied(15, 23, 42, 95))
+        .corner_radius(CornerRadius::same(6))
+        .stroke(Stroke::new(
+            0.7_f32,
+            Color32::from_rgba_unmultiplied(
+                palette.border_rgb.0,
+                palette.border_rgb.1,
+                palette.border_rgb.2,
+                34,
+            ),
+        ))
+        .inner_margin(egui::Margin::symmetric(7, 3))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if total > 0 {
+                    ui.label(
+                        egui::RichText::new(format!("{} tok", ProviderTelemetry::format_tokens(total)))
+                            .size(9.5)
+                            .monospace()
+                            .color(palette.text_primary),
+                    );
+                    if tel.today_api_equiv_usd >= 0.01 {
+                        ui.label(
+                            egui::RichText::new(format!("~${:.2}", tel.today_api_equiv_usd))
+                                .size(9.5)
+                                .monospace()
+                                .color(Color32::from_rgb(125, 211, 252)),
+                        );
+                    }
+                }
+                if let Some(hit) = tel.cache_hit_ratio {
+                    let col = if hit < 70.0 {
+                        Color32::from_rgb(251, 191, 36)
+                    } else {
+                        Color32::from_rgb(52, 211, 153)
+                    };
+                    ui.label(
+                        egui::RichText::new(format!("Cache {:.0}%", hit))
+                            .size(9.5)
+                            .monospace()
+                            .strong()
+                            .color(col),
+                    );
+                }
+                if let Some(ctx_pct) = tel.active_context_percent {
+                    let col = if ctx_pct >= 85.0 {
+                        Color32::from_rgb(248, 113, 113)
+                    } else if ctx_pct >= 70.0 {
+                        Color32::from_rgb(251, 191, 36)
+                    } else {
+                        palette.text_muted
+                    };
+                    ui.label(
+                        egui::RichText::new(format!("Ctx {:.0}%", ctx_pct))
+                            .size(9.5)
+                            .monospace()
+                            .strong()
+                            .color(col),
+                    );
+                }
+            });
+        });
+
+    row.response.on_hover_ui(|ui| {
+        let mut lines = Vec::new();
+        lines.push("Today's local CLI telemetry:".to_string());
+        if total > 0 {
+            lines.push(format!(
+                "Input: {} · Cached read: {} · Output: {}",
+                ProviderTelemetry::format_tokens(tel.today_input_tokens),
+                ProviderTelemetry::format_tokens(tel.today_cache_read_tokens),
+                ProviderTelemetry::format_tokens(tel.today_output_tokens),
+            ));
+            if tel.today_cache_create_tokens > 0 {
+                lines.push(format!(
+                    "Cache write: {}",
+                    ProviderTelemetry::format_tokens(tel.today_cache_create_tokens)
+                ));
+            }
+            if tel.today_reasoning_tokens > 0 {
+                lines.push(format!(
+                    "Reasoning: {}",
+                    ProviderTelemetry::format_tokens(tel.today_reasoning_tokens)
+                ));
+            }
+            lines.push(format!(
+                "Estimated API-equivalent value today: ~${:.2}",
+                tel.today_api_equiv_usd
+            ));
+        }
+        if let Some(hit) = tel.cache_hit_ratio {
+            lines.push(format!(
+                "Prompt cache hit rate: {:.1}%{}",
+                hit,
+                if hit < 70.0 {
+                    " (low — context churn burns quota faster)"
+                } else {
+                    ""
+                }
+            ));
+        }
+        if let Some(ctx_pct) = tel.active_context_percent {
+            let model_str = tel
+                .active_model
+                .as_deref()
+                .map(|m| format!(" ({m})"))
+                .unwrap_or_default();
+            lines.push(format!("Latest session context fill: {:.0}%{model_str}", ctx_pct));
+        }
+        ui.label(lines.join("\n"));
     });
 }

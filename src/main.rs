@@ -10,6 +10,7 @@ mod notify;
 mod poller;
 mod providers;
 mod status;
+mod telemetry;
 mod tray;
 mod ui;
 
@@ -128,6 +129,7 @@ fn main() -> eframe::Result<()> {
             }
             guard.history = providers::demo_history();
             guard.health = status::demo_health(now);
+            guard.telemetry = telemetry::demo_telemetry();
             guard.is_refreshing = false;
             guard.last_refresh = Some(now - ChronoDuration::seconds(14));
             guard.next_refresh_at = Some(now + ChronoDuration::seconds(46));
