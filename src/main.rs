@@ -94,8 +94,8 @@ fn main() -> eframe::Result<()> {
         config::AppConfig {
             demo_mode: true,
             overlay_opacity: 0.92,
-            window_size: [380.0, 808.0],
-            compact_size: [312.0, 330.0],
+            window_size: [396.0, 945.0],
+            compact_size: [316.0, 330.0],
             ..Default::default()
         }
     } else {

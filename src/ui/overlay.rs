@@ -373,17 +373,18 @@ fn render_compact_card(
             if is_overage {
                 badge(
                     ui,
-                    "OVERAGE",
+                    "OVR",
                     Color32::from_rgba_unmultiplied(245, 158, 11, 58),
                     Color32::from_rgb(253, 224, 71),
-                );
+                )
+                .on_hover_text("Spending paid overage credits");
             }
 
             if let Some(until) = snap.backoff_until {
                 let rem_secs = until.signed_duration_since(now).num_seconds();
                 if rem_secs > 0 {
                     let mut buf = StackStr::<20>::new();
-                    let _ = write!(buf, "429 {}m {:02}s", rem_secs / 60, rem_secs % 60);
+                    let _ = write!(buf, "429 {}m", (rem_secs / 60).max(1));
                     badge(
                         ui,
                         buf.as_str(),
@@ -599,75 +600,6 @@ fn render_expanded_card(
                 render_health_indicator(ui, h, false);
             }
 
-            if let Some(tel) = telemetry {
-                render_activity_pills(ui, tel, false);
-            }
-
-            if snap.is_throttled {
-                badge(
-                    ui,
-                    "THROTTLED",
-                    Color32::from_rgba_unmultiplied(239, 68, 68, 72),
-                    Color32::from_rgb(254, 202, 202),
-                )
-                .on_hover_text("Provider reports rate limit reached (requests currently blocked)");
-            } else if is_low {
-                badge(
-                    ui,
-                    "LOW",
-                    Color32::from_rgba_unmultiplied(239, 68, 68, 60),
-                    Color32::from_rgb(252, 165, 165),
-                );
-            }
-
-            if is_overage {
-                badge(
-                    ui,
-                    "OVERAGE",
-                    Color32::from_rgba_unmultiplied(245, 158, 11, 58),
-                    Color32::from_rgb(253, 224, 71),
-                )
-                .on_hover_text("Spending paid extra-usage credits beyond included subscription quota");
-            }
-
-            if let Some(until) = snap.backoff_until {
-                let rem_secs = until.signed_duration_since(now).num_seconds();
-                if rem_secs > 0 {
-                    let mut buf = StackStr::<20>::new();
-                    let _ = write!(buf, "Retry {}m {:02}s", rem_secs / 60, rem_secs % 60);
-                    badge(
-                        ui,
-                        buf.as_str(),
-                        Color32::from_rgba_unmultiplied(245, 158, 11, 48),
-                        Color32::from_rgb(252, 211, 77),
-                    )
-                    .on_hover_text("Backing off scheduled polls after HTTP 429 (click Refresh to retry now)");
-                }
-            }
-
-            if let Some(ms) = snap.poll_latency_ms
-                && ms >= 2500
-            {
-                let mut lat_buf = StackStr::<12>::new();
-                let _ = write!(lat_buf, "{:.1}s", ms as f64 / 1000.0);
-                badge(
-                    ui,
-                    lat_buf.as_str(),
-                    Color32::from_rgba_unmultiplied(245, 158, 11, 36),
-                    Color32::from_rgb(252, 211, 77),
-                )
-                .on_hover_text(format!("Slow provider response ({ms} ms)"));
-            }
-
-            if is_stale {
-                badge(
-                    ui,
-                    "stale",
-                    Color32::from_rgba_unmultiplied(245, 158, 11, 45),
-                    Color32::from_rgb(252, 211, 77),
-                );
-            }
-
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if collapsed {
                     // Compact inline summary chips when card is collapsed
@@ -737,6 +669,96 @@ fn render_expanded_card(
 
         if collapsed {
             return;
+        }
+
+        // Dedicated wrapping badge sub-row for alerts, live agent activity, backoff, and latency
+        // so the header title row never collides with the right-aligned auth/refresh controls.
+        let has_backoff = snap
+            .backoff_until
+            .is_some_and(|until| until.signed_duration_since(now).num_seconds() > 0);
+        let has_slow_latency = snap.poll_latency_ms.is_some_and(|ms| ms >= 2500);
+        let has_activity = telemetry.is_some_and(|t| t.active_sessions > 0 || t.waiting_sessions > 0);
+        if snap.is_throttled
+            || is_low
+            || is_overage
+            || has_backoff
+            || has_slow_latency
+            || is_stale
+            || has_activity
+        {
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(5.0, 3.0);
+                if let Some(tel) = telemetry {
+                    render_activity_pills(ui, tel, false);
+                }
+                if snap.is_throttled {
+                    badge(
+                        ui,
+                        "THROTTLED",
+                        Color32::from_rgba_unmultiplied(239, 68, 68, 72),
+                        Color32::from_rgb(254, 202, 202),
+                    )
+                    .on_hover_text(
+                        "Provider reports rate limit reached (requests currently blocked)",
+                    );
+                } else if is_low {
+                    badge(
+                        ui,
+                        "LOW",
+                        Color32::from_rgba_unmultiplied(239, 68, 68, 60),
+                        Color32::from_rgb(252, 165, 165),
+                    );
+                }
+                if is_overage {
+                    badge(
+                        ui,
+                        "OVERAGE",
+                        Color32::from_rgba_unmultiplied(245, 158, 11, 58),
+                        Color32::from_rgb(253, 224, 71),
+                    )
+                    .on_hover_text(
+                        "Spending paid extra-usage credits beyond included subscription quota",
+                    );
+                }
+                if let Some(until) = snap.backoff_until {
+                    let rem_secs = until.signed_duration_since(now).num_seconds();
+                    if rem_secs > 0 {
+                        let mut buf = StackStr::<20>::new();
+                        let _ = write!(buf, "Retry {}m {:02}s", rem_secs / 60, rem_secs % 60);
+                        badge(
+                            ui,
+                            buf.as_str(),
+                            Color32::from_rgba_unmultiplied(245, 158, 11, 48),
+                            Color32::from_rgb(252, 211, 77),
+                        )
+                        .on_hover_text(
+                            "Backing off scheduled polls after HTTP 429 (click Refresh to retry now)",
+                        );
+                    }
+                }
+                if let Some(ms) = snap.poll_latency_ms
+                    && ms >= 2500
+                {
+                    let mut lat_buf = StackStr::<12>::new();
+                    let _ = write!(lat_buf, "{:.1}s", ms as f64 / 1000.0);
+                    badge(
+                        ui,
+                        lat_buf.as_str(),
+                        Color32::from_rgba_unmultiplied(245, 158, 11, 36),
+                        Color32::from_rgb(252, 211, 77),
+                    )
+                    .on_hover_text(format!("Slow provider response ({ms} ms)"));
+                }
+                if is_stale {
+                    badge(
+                        ui,
+                        "stale",
+                        Color32::from_rgba_unmultiplied(245, 158, 11, 45),
+                        Color32::from_rgb(252, 211, 77),
+                    );
+                }
+            });
         }
 
         ui.add_space(6.0);
@@ -1367,7 +1389,7 @@ fn render_activity_pills(ui: &mut egui::Ui, tel: &ProviderTelemetry, compact: bo
     if tel.active_sessions > 0 {
         let mut buf = StackStr::<16>::new();
         if compact {
-            let _ = write!(buf, "{}●", tel.active_sessions);
+            let _ = write!(buf, "{} run", tel.active_sessions);
         } else {
             let _ = write!(buf, "{} active", tel.active_sessions);
         }
@@ -1385,7 +1407,7 @@ fn render_activity_pills(ui: &mut egui::Ui, tel: &ProviderTelemetry, compact: bo
     if tel.waiting_sessions > 0 {
         let mut buf = StackStr::<16>::new();
         if compact {
-            let _ = write!(buf, "{}?", tel.waiting_sessions);
+            let _ = write!(buf, "{} wait", tel.waiting_sessions);
         } else {
             let _ = write!(buf, "{} waiting", tel.waiting_sessions);
         }
