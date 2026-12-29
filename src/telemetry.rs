@@ -11,8 +11,9 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, UNIX_EPOCH};
 
 const MAX_SCANNED_FILES: usize = 256;
-const ACTIVE_WINDOW_SECS: i64 = 25;
-const WAITING_WINDOW_SECS: i64 = 180;
+const ACTIVE_WINDOW_SECS: i64 = 90;
+const RUNNING_STEP_WINDOW_SECS: i64 = 180;
+const WAITING_WINDOW_SECS: i64 = 300;
 
 /// Local-only developer telemetry gathered from CLI logs/state (zero cloud API calls).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -123,6 +124,8 @@ struct FileTelemetrySummary {
     last_event_ts: i64,
     last_turn_waiting: bool,
     last_turn_active: bool,
+    /// True when the latest log entry explicitly marks an in-flight/running step.
+    has_open_running_step: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -148,9 +151,10 @@ pub async fn collect_all(custom_agy_binary: Option<String>) -> [ProviderTelemetr
     let now = Utc::now();
     let today_start = local_midnight_utc();
 
-    let agy_fut = collect_antigravity_telemetry(custom_agy_binary);
+    let agy_srv_fut = collect_antigravity_server_status(custom_agy_binary);
     let disk_fut = tokio::task::spawn_blocking(move || {
         let mut cache = global_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let agy_local = collect_antigravity_local(&mut cache, today_start, now);
         let claude = collect_claude_local(&mut cache, today_start, now);
         let chatgpt = collect_codex_local(&mut cache, today_start, now);
         // Prevent unbounded cache growth across days
@@ -158,11 +162,13 @@ pub async fn collect_all(custom_agy_binary: Option<String>) -> [ProviderTelemetr
             let today_ord = local_day_ordinal();
             cache.files.retain(|_, v| v.day_ordinal == today_ord);
         }
-        (claude, chatgpt)
+        (agy_local, claude, chatgpt)
     });
 
-    let (agy, disk_res) = tokio::join!(agy_fut, disk_fut);
-    let (claude, chatgpt) = disk_res.unwrap_or_default();
+    let (agy_srv, disk_res) = tokio::join!(agy_srv_fut, disk_fut);
+    let (mut agy, claude, chatgpt) = disk_res.unwrap_or_default();
+    agy.active_sessions = agy.active_sessions.max(agy_srv.active_sessions);
+    agy.waiting_sessions = agy.waiting_sessions.max(agy_srv.waiting_sessions);
     [agy, claude, chatgpt]
 }
 
@@ -184,7 +190,7 @@ fn local_midnight_utc() -> DateTime<Utc> {
         .unwrap_or_else(|| Utc::now() - chrono::Duration::hours(24))
 }
 
-async fn collect_antigravity_telemetry(custom_binary: Option<String>) -> ProviderTelemetry {
+async fn collect_antigravity_server_status(custom_binary: Option<String>) -> ProviderTelemetry {
     let Some(binary) = find_agy_binary(custom_binary.as_deref()) else {
         return ProviderTelemetry::default();
     };
@@ -278,6 +284,16 @@ fn extract_first_u32(s: &str) -> Option<u32> {
     digits.parse().ok()
 }
 
+fn agy_brain_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(home) = config::home_dir() {
+        let gemini = home.join(".gemini");
+        dirs.push(gemini.join("antigravity-cli").join("brain"));
+        dirs.push(gemini.join("antigravity").join("brain"));
+    }
+    dirs
+}
+
 fn claude_projects_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Ok(dir) = std::env::var("CLAUDE_CONFIG_DIR") {
@@ -298,6 +314,65 @@ fn codex_sessions_dirs() -> Vec<PathBuf> {
         dirs.push(home.join(".codex").join("sessions"));
     }
     dirs
+}
+
+fn collect_antigravity_local(
+    cache: &mut TelemetryFileCache,
+    today_start: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> ProviderTelemetry {
+    let today_ts = today_start.timestamp();
+    let day_ord = local_day_ordinal();
+    let mut files = Vec::new();
+    for dir in agy_brain_dirs() {
+        if dir.is_dir() {
+            files.extend(collect_recent_agy_transcripts(&dir, today_ts));
+        }
+    }
+    if files.is_empty() {
+        return ProviderTelemetry::default();
+    }
+    aggregate_files(files, day_ord, now.timestamp(), cache, |path| {
+        parse_agy_transcript_file(path, today_ts)
+    })
+}
+
+/// Locate `<brain>/<conversation-id>/.system_generated/logs/transcript.jsonl` files modified since
+/// `min_mtime_secs` without walking arbitrary artifact or scratch directories.
+fn collect_recent_agy_transcripts(brain_root: &Path, min_mtime_secs: i64) -> Vec<(PathBuf, i64, u64)> {
+    let mut out = Vec::new();
+    let Ok(entries) = fs::read_dir(brain_root) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        if out.len() >= MAX_SCANNED_FILES {
+            break;
+        }
+        let conv_dir = entry.path();
+        if !conv_dir.is_dir() {
+            continue;
+        }
+        let transcript = conv_dir
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        let Ok(meta) = fs::metadata(&transcript) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let mtime_secs = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        if mtime_secs >= min_mtime_secs {
+            out.push((transcript, mtime_secs, meta.len()));
+        }
+    }
+    out
 }
 
 fn collect_claude_local(
@@ -439,7 +514,12 @@ fn aggregate_files(
 
         let effective_ts = summary.last_event_ts.max(mtime_secs);
         let age_secs = now_ts.saturating_sub(effective_ts);
-        match classify_activity(age_secs, summary.last_turn_active, summary.last_turn_waiting) {
+        match classify_activity(
+            age_secs,
+            summary.last_turn_active,
+            summary.last_turn_waiting,
+            summary.has_open_running_step,
+        ) {
             SessionActivity::Active => out.active_sessions = out.active_sessions.saturating_add(1),
             SessionActivity::Waiting => {
                 out.waiting_sessions = out.waiting_sessions.saturating_add(1)
@@ -466,14 +546,159 @@ fn aggregate_files(
     out
 }
 
-fn classify_activity(age_secs: i64, last_turn_active: bool, last_turn_waiting: bool) -> SessionActivity {
-    if age_secs <= ACTIVE_WINDOW_SECS && last_turn_active {
+fn classify_activity(
+    age_secs: i64,
+    last_turn_active: bool,
+    last_turn_waiting: bool,
+    has_open_running_step: bool,
+) -> SessionActivity {
+    let active_limit = if has_open_running_step {
+        RUNNING_STEP_WINDOW_SECS
+    } else {
+        ACTIVE_WINDOW_SECS
+    };
+    if age_secs <= active_limit && (last_turn_active || has_open_running_step) {
         SessionActivity::Active
     } else if age_secs <= WAITING_WINDOW_SECS && last_turn_waiting {
         SessionActivity::Waiting
     } else {
         SessionActivity::Idle
     }
+}
+
+#[derive(Debug, Default)]
+struct AgyStepUsage {
+    input: u64,
+    output: u64,
+    cache_read: u64,
+    model: String,
+    in_today: bool,
+}
+
+/// Parse an Antigravity `brain/<conversation-id>/.system_generated/logs/transcript.jsonl` log.
+fn parse_agy_transcript_file(path: &Path, today_ts: i64) -> FileTelemetrySummary {
+    let Ok(file) = File::open(path) else {
+        return FileTelemetrySummary::default();
+    };
+    let reader = BufReader::new(file);
+
+    let mut dedup: HashMap<u64, AgyStepUsage> = HashMap::new();
+    let mut anon_counter = 1_000_000u64;
+    let mut summary = FileTelemetrySummary::default();
+
+    for line in reader.lines().map_while(Result::ok) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || !trimmed.starts_with('{') {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+
+        let event_ts = val
+            .get("created_at")
+            .or_else(|| val.get("timestamp"))
+            .and_then(Value::as_str)
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.timestamp());
+        if let Some(ts) = event_ts {
+            summary.last_event_ts = summary.last_event_ts.max(ts);
+        }
+        let in_today = event_ts.map(|ts| ts >= today_ts).unwrap_or(true);
+
+        let ev_type = val.get("type").and_then(Value::as_str).unwrap_or("");
+        let status = val.get("status").and_then(Value::as_str).unwrap_or("");
+        let has_tool_calls = val
+            .get("tool_calls")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty());
+
+        if status.eq_ignore_ascii_case("RUNNING") || status.eq_ignore_ascii_case("IN_PROGRESS") {
+            summary.last_turn_active = true;
+            summary.last_turn_waiting = false;
+            summary.has_open_running_step = true;
+        } else if ev_type == "USER_INPUT" || ev_type == "SYSTEM_MESSAGE" || ev_type == "GENERIC" {
+            // User submitted input, background task notified the agent, or a tool step finished
+            // and the planner is about to run its next turn.
+            summary.last_turn_active = true;
+            summary.last_turn_waiting = false;
+            summary.has_open_running_step = false;
+        } else if ev_type == "PLANNER_RESPONSE" {
+            summary.has_open_running_step = false;
+            if has_tool_calls {
+                summary.last_turn_active = true;
+                summary.last_turn_waiting = false;
+            } else {
+                // Final assistant reply without further tool calls -> awaiting user input.
+                summary.last_turn_active = false;
+                summary.last_turn_waiting = true;
+            }
+        }
+
+        let input = val.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+        let output = val.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+        let cache_read = val
+            .get("cache_read_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+
+        if input > 0 || output > 0 || cache_read > 0 {
+            let model = val
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let context_tokens = input.saturating_add(cache_read);
+            if context_tokens > 0 {
+                let limit = 1_000_000u64; // Gemini 1M context window
+                summary.last_context_percent =
+                    Some(((context_tokens as f64 / limit as f64) * 100.0).clamp(0.0, 100.0));
+                if !model.is_empty() {
+                    summary.last_model = Some(model.clone());
+                }
+            }
+
+            let step_key = val.get("step_index").and_then(Value::as_u64).unwrap_or_else(|| {
+                anon_counter += 1;
+                anon_counter
+            });
+            let entry = dedup.entry(step_key).or_default();
+            entry.input = entry.input.max(input);
+            entry.output = entry.output.max(output);
+            entry.cache_read = entry.cache_read.max(cache_read);
+            if !model.is_empty() {
+                entry.model = model;
+            }
+            entry.in_today |= in_today;
+        }
+    }
+
+    for step in dedup.values() {
+        if !step.in_today {
+            continue;
+        }
+        summary.input_tokens = summary.input_tokens.saturating_add(step.input);
+        summary.output_tokens = summary.output_tokens.saturating_add(step.output);
+        summary.cache_read_tokens = summary.cache_read_tokens.saturating_add(step.cache_read);
+        summary.api_equiv_usd +=
+            estimate_gemini_cost_usd(&step.model, step.input, step.cache_read, step.output);
+    }
+
+    summary
+}
+
+fn estimate_gemini_cost_usd(model: &str, uncached_input: u64, cache_read: u64, output: u64) -> f64 {
+    let lower = model.to_lowercase();
+    let (in_rate, cached_rate, out_rate) = if lower.contains("flash-lite") || lower.contains("flash_lite") {
+        (0.10, 0.025, 0.40)
+    } else if lower.contains("flash") || lower.contains("carbon") {
+        (0.30, 0.075, 2.50)
+    } else {
+        // Pro / Neon / Helium default tier
+        (1.25, 0.31, 10.0)
+    };
+    (uncached_input as f64 * in_rate + cache_read as f64 * cached_rate + output as f64 * out_rate)
+        / 1_000_000.0
 }
 
 #[derive(Debug, Default)]
@@ -871,6 +1096,54 @@ mod tests {
         let js = parse_agy_server_status(r#"{"active_turns": 3, "waiting_turns": 1}"#);
         assert_eq!(js.active_sessions, 3);
         assert_eq!(js.waiting_sessions, 1);
+    }
+
+    #[test]
+    fn parses_agy_brain_transcript_for_active_waiting_and_tokens() {
+        let root = std::env::temp_dir().join(format!("ai-usage-agy-tel-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+
+        let now = Utc::now();
+        let ts = now.to_rfc3339();
+
+        // Conversation 1: actively running tool step (and a duplicate transcript_full.jsonl that must be ignored)
+        let conv1_logs = root.join("conv-active").join(".system_generated").join("logs");
+        fs::create_dir_all(&conv1_logs).unwrap();
+        let active_jsonl = format!(
+            "{{\"step_index\":1,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"created_at\":\"{ts}\"}}\n\
+             {{\"step_index\":2,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"{ts}\",\"model\":\"gemini-4-neon-high\",\"input_tokens\":5000,\"cache_read_tokens\":195000,\"output_tokens\":400,\"tool_calls\":[{{\"name\":\"run_command\"}}]}}\n\
+             {{\"step_index\":3,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"RUNNING\",\"created_at\":\"{ts}\"}}\n"
+        );
+        fs::write(conv1_logs.join("transcript.jsonl"), &active_jsonl).unwrap();
+        fs::write(conv1_logs.join("transcript_full.jsonl"), &active_jsonl).unwrap();
+
+        // Conversation 2: finished reply with no tool calls -> waiting on user
+        let conv2_logs = root.join("conv-waiting").join(".system_generated").join("logs");
+        fs::create_dir_all(&conv2_logs).unwrap();
+        let waiting_jsonl = format!(
+            "{{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"{ts}\",\"model\":\"gemini-4-neon-high\",\"input_tokens\":1000,\"cache_read_tokens\":49000,\"output_tokens\":250,\"content\":\"All done!\"}}\n"
+        );
+        fs::write(conv2_logs.join("transcript.jsonl"), waiting_jsonl).unwrap();
+
+        let files = collect_recent_agy_transcripts(&root, (now - chrono::Duration::hours(1)).timestamp());
+        assert_eq!(files.len(), 2);
+
+        let mut cache = TelemetryFileCache::default();
+        let tel = aggregate_files(files, local_day_ordinal(), now.timestamp(), &mut cache, |p| {
+            parse_agy_transcript_file(p, (now - chrono::Duration::hours(1)).timestamp())
+        });
+
+        assert_eq!(tel.active_sessions, 1);
+        assert_eq!(tel.waiting_sessions, 1);
+        assert_eq!(tel.today_input_tokens, 6_000);
+        assert_eq!(tel.today_cache_read_tokens, 244_000);
+        assert_eq!(tel.today_output_tokens, 650);
+        // 244k / 250k = 97.6%
+        assert!((tel.cache_hit_ratio.unwrap() - 97.6).abs() < 0.1);
+        assert!(tel.active_context_percent.is_some());
+        assert!(tel.today_api_equiv_usd > 0.0);
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
