@@ -9,6 +9,7 @@ mod models;
 mod notify;
 mod poller;
 mod providers;
+mod status;
 mod tray;
 mod ui;
 
@@ -126,6 +127,7 @@ fn main() -> eframe::Result<()> {
                 *guard.get_mut(pid) = providers::demo_snapshot(pid);
             }
             guard.history = providers::demo_history();
+            guard.health = status::demo_health(now);
             guard.is_refreshing = false;
             guard.last_refresh = Some(now - ChronoDuration::seconds(14));
             guard.next_refresh_at = Some(now + ChronoDuration::seconds(46));

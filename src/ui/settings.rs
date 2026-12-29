@@ -146,6 +146,16 @@ pub fn render(app: &mut UsageMonitorApp, ctx: &egui::Context, ui: &mut egui::Ui)
 
                 if ui
                     .checkbox(
+                        &mut app.config.show_provider_status,
+                        "Show live provider incident / status indicator",
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+
+                if ui
+                    .checkbox(
                         &mut app.config.hover_brighten,
                         "Auto-brighten overlay when hovered",
                     )

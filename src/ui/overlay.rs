@@ -4,6 +4,7 @@ use crate::models::{
     WindowKind,
 };
 use crate::poller::PollerCommand;
+use crate::status::{IncidentLevel, ProviderHealth};
 use crate::ui::icons;
 use crate::ui::{
     provider_accent_color, remaining_bar_color, theme_palette, ThemePalette, UsageMonitorApp,
@@ -58,10 +59,16 @@ pub fn render(app: &mut UsageMonitorApp, _ctx: &egui::Context, ui: &mut egui::Ui
                         continue;
                     }
                     shown_any = true;
+                    let health = if app.config.show_provider_status {
+                        snapshot_state.health_for(provider_snap.provider)
+                    } else {
+                        None
+                    };
                     if app.config.compact_mode {
                         render_compact_card(
                             ui,
                             provider_snap,
+                            health,
                             &snapshot_state.history,
                             now,
                             now_local,
@@ -74,6 +81,7 @@ pub fn render(app: &mut UsageMonitorApp, _ctx: &egui::Context, ui: &mut egui::Ui
                         render_expanded_card(
                             ui,
                             provider_snap,
+                            health,
                             &snapshot_state.history,
                             now,
                             now_local,
@@ -239,6 +247,7 @@ pub fn render(app: &mut UsageMonitorApp, _ctx: &egui::Context, ui: &mut egui::Ui
 fn render_compact_card(
     ui: &mut egui::Ui,
     snap: &ProviderSnapshot,
+    health: Option<&ProviderHealth>,
     history: &UsageHistory,
     now: DateTime<Utc>,
     now_local: DateTime<Local>,
@@ -252,7 +261,8 @@ fn render_compact_card(
         .map(|m| m <= low_threshold)
         .unwrap_or(false);
     let is_overage = snap.credits.as_ref().is_some_and(|c| c.is_overage);
-    let border_col = if snap.is_throttled || is_low {
+    let is_severe_outage = health.is_some_and(|h| h.level.is_severe());
+    let border_col = if snap.is_throttled || is_low || is_severe_outage {
         Color32::from_rgba_unmultiplied(248, 113, 113, 185)
     } else if is_overage {
         Color32::from_rgba_unmultiplied(251, 191, 36, 175)
@@ -280,6 +290,12 @@ fn render_compact_card(
                     .strong()
                     .color(palette.text_primary),
             );
+
+            if let Some(h) = health
+                && h.level.is_incident()
+            {
+                render_health_indicator(ui, h, true);
+            }
 
             if snap.is_throttled {
                 badge(
@@ -427,6 +443,7 @@ fn render_compact_bucket_row(
 fn render_expanded_card(
     ui: &mut egui::Ui,
     snap: &ProviderSnapshot,
+    health: Option<&ProviderHealth>,
     history: &UsageHistory,
     now: DateTime<Utc>,
     now_local: DateTime<Local>,
@@ -446,11 +463,12 @@ fn render_expanded_card(
         .map(|m| m <= low_threshold)
         .unwrap_or(false);
     let is_overage = snap.credits.as_ref().is_some_and(|c| c.is_overage);
+    let is_severe_outage = health.is_some_and(|h| h.level.is_severe());
     let is_stale = snap
         .last_updated
         .map(|ts| now.signed_duration_since(ts).num_seconds() > stale_after_secs)
         .unwrap_or(false);
-    let border_col = if snap.is_throttled || is_low {
+    let border_col = if snap.is_throttled || is_low || is_severe_outage {
         Color32::from_rgba_unmultiplied(248, 113, 113, 185)
     } else if is_overage {
         Color32::from_rgba_unmultiplied(251, 191, 36, 175)
@@ -510,6 +528,10 @@ fn render_expanded_card(
                     Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 34),
                     accent,
                 );
+            }
+
+            if let Some(h) = health {
+                render_health_indicator(ui, h, false);
             }
 
             if snap.is_throttled {
@@ -1176,4 +1198,58 @@ fn badge(ui: &mut egui::Ui, text: &str, fill: Color32, text_color: Color32) -> e
             ui.label(egui::RichText::new(text).size(9.5).strong().color(text_color));
         })
         .response
+}
+
+fn render_health_indicator(ui: &mut egui::Ui, health: &ProviderHealth, compact: bool) {
+    let (dot_col, bg_col, fg_col) = match health.level {
+        IncidentLevel::Operational => (
+            Color32::from_rgb(52, 211, 153),
+            Color32::TRANSPARENT,
+            Color32::from_rgb(52, 211, 153),
+        ),
+        IncidentLevel::Maintenance => (
+            Color32::from_rgb(96, 165, 250),
+            Color32::from_rgba_unmultiplied(59, 130, 246, 42),
+            Color32::from_rgb(147, 197, 253),
+        ),
+        IncidentLevel::Degraded => (
+            Color32::from_rgb(251, 191, 36),
+            Color32::from_rgba_unmultiplied(245, 158, 11, 48),
+            Color32::from_rgb(253, 224, 71),
+        ),
+        IncidentLevel::PartialOutage | IncidentLevel::MajorOutage => (
+            Color32::from_rgb(248, 113, 113),
+            Color32::from_rgba_unmultiplied(239, 68, 68, 62),
+            Color32::from_rgb(254, 202, 202),
+        ),
+    };
+
+    let resp = if !health.level.is_incident() || compact {
+        let (rect, resp) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::click());
+        let c = rect.center();
+        ui.painter().circle_filled(
+            c,
+            3.8,
+            Color32::from_rgba_unmultiplied(dot_col.r(), dot_col.g(), dot_col.b(), 55),
+        );
+        ui.painter().circle_filled(c, 2.2, dot_col);
+        resp
+    } else {
+        let resp = badge(ui, health.level.short_label(), bg_col, fg_col);
+        ui.interact(resp.rect, ui.id().with(&health.status_url), Sense::click())
+    };
+
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if resp.clicked() {
+        let _ = crate::auth::open_browser(&health.status_url);
+    }
+    resp.on_hover_ui(|ui| {
+        let checked = health.checked_at.with_timezone(&Local).format("%H:%M");
+        ui.label(format!(
+            "{}\nChecked {} · click to open status page",
+            health.description, checked
+        ));
+    });
 }

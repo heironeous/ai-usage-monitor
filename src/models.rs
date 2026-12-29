@@ -1,4 +1,5 @@
 use crate::history::UsageHistory;
+use crate::status::ProviderHealth;
 use chrono::{DateTime, Local, Utc};
 use serde::{Deserialize, Serialize};
 use std::fmt::{self, Write as _};
@@ -480,6 +481,7 @@ impl ProviderSnapshot {
 #[derive(Debug, Clone)]
 pub struct DashboardState {
     pub providers: [ProviderSnapshot; 3],
+    pub health: [Option<ProviderHealth>; 3],
     pub history: UsageHistory,
     pub is_refreshing: bool,
     pub last_refresh: Option<DateTime<Utc>>,
@@ -494,11 +496,17 @@ impl DashboardState {
                 ProviderSnapshot::initial(ProviderId::Claude),
                 ProviderSnapshot::initial(ProviderId::ChatGpt),
             ],
+            health: [None, None, None],
             history: UsageHistory::default(),
             is_refreshing: true,
             last_refresh: None,
             next_refresh_at: None,
         }
+    }
+
+    #[inline]
+    pub fn health_for(&self, id: ProviderId) -> Option<&ProviderHealth> {
+        self.health[id.index()].as_ref()
     }
 
     #[inline]

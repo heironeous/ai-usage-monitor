@@ -7,6 +7,7 @@ use crate::models::{
 };
 use crate::notify::{self, AlertTracker};
 use crate::providers;
+use crate::status;
 use crate::tray::{TrayAction, TrayUpdate, TrayUpdateSender};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use reqwest::Client;
@@ -229,9 +230,13 @@ pub fn spawn_background_runtime(
 
         // Perform initial fetch immediately on startup.
         let mut claude_backoff_until: Option<Instant> = None;
+        if config.show_provider_status {
+            refresher.spawn_status_refresh();
+        }
         refresher.refresh_all(&config, &mut claude_backoff_until, &mut alert_tracker, true).await;
 
         let mut last_poll_wall: DateTime<Utc> = Utc::now();
+        let mut last_status_poll_wall: DateTime<Utc> = Utc::now();
         let mut last_forced = Instant::now();
         let mut heartbeat = tokio::time::interval(Duration::from_secs(5));
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -240,6 +245,12 @@ pub fn spawn_background_runtime(
             tokio::select! {
                 _ = heartbeat.tick() => {
                     let now_wall = Utc::now();
+                    if config.show_provider_status
+                        && now_wall.signed_duration_since(last_status_poll_wall).num_seconds() >= 180
+                    {
+                        refresher.spawn_status_refresh();
+                        last_status_poll_wall = now_wall;
+                    }
                     // Check wall-clock elapsed time so waking from OS sleep/hibernation
                     // triggers an immediate refresh rather than waiting on a paused monotonic timer.
                     let elapsed = now_wall.signed_duration_since(last_poll_wall).num_seconds();
@@ -269,6 +280,10 @@ pub fn spawn_background_runtime(
                             if last_forced.elapsed() < Duration::from_secs(2) => {}
                         PollerCommand::ForceRefresh => {
                             claude_backoff_until = None;
+                            if config.show_provider_status {
+                                refresher.spawn_status_refresh();
+                                last_status_poll_wall = Utc::now();
+                            }
                             refresher.refresh_all(&config, &mut claude_backoff_until, &mut alert_tracker, true).await;
                             last_poll_wall = Utc::now();
                             last_forced = Instant::now();
@@ -288,8 +303,21 @@ pub fn spawn_background_runtime(
                                 || new_cfg.providers.agy_binary_path != config.providers.agy_binary_path
                                 || new_cfg.providers.include_agy_partner_pool != config.providers.include_agy_partner_pool;
 
+                            let status_toggled = new_cfg.show_provider_status != config.show_provider_status;
+
                             config = new_cfg;
                             interval_secs = config.refresh_interval_secs.clamp(10, 86_400);
+
+                            if status_toggled {
+                                if config.show_provider_status {
+                                    refresher.spawn_status_refresh();
+                                    last_status_poll_wall = Utc::now();
+                                } else {
+                                    mutate_dashboard_state(&state, |guard| {
+                                        guard.health = [None, None, None];
+                                    });
+                                }
+                            }
 
                             if refresh_needed {
                                 refresher.refresh_all(&config, &mut claude_backoff_until, &mut alert_tracker, false).await;
@@ -460,6 +488,24 @@ impl Refresher {
             Some(ChronoDuration::seconds(interval_secs)),
             Some(alert_tracker),
         );
+    }
+
+    /// Fetch public provider status pages asynchronously without delaying usage polls.
+    fn spawn_status_refresh(&self) {
+        let client = self.client.clone();
+        let state = self.state.clone();
+        let repaint = self.repaint.clone();
+        tokio::spawn(async move {
+            let incoming = status::fetch_all(&client).await;
+            mutate_dashboard_state(&state, |guard| {
+                for (slot, maybe_health) in guard.health.iter_mut().zip(incoming) {
+                    if maybe_health.is_some() {
+                        *slot = maybe_health;
+                    }
+                }
+            });
+            repaint.request_repaint();
+        });
     }
 
     /// Run a sign-in flow without blocking the poll loop, then report back and refresh.
