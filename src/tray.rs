@@ -351,11 +351,11 @@ pub fn init_tray(
                             last_tooltip = upd.tooltip;
                         }
                         let sig = compute_icon_signature(&upd.levels, upd.low_alert);
-                        if last_sig != Some(sig) {
-                            if let Ok(bitmap) = render_tray_icon_from_sig(sig) {
-                                let _ = tray_icon.set_icon(Some(bitmap));
-                                last_sig = Some(sig);
-                            }
+                        if last_sig != Some(sig)
+                            && let Ok(bitmap) = render_tray_icon_from_sig(sig)
+                        {
+                            let _ = tray_icon.set_icon(Some(bitmap));
+                            last_sig = Some(sig);
                         }
                     }
                     gtk::glib::ControlFlow::Continue

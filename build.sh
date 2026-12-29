@@ -251,25 +251,144 @@ warn "Run directly: $OUT_BIN"
 
 # --- Optional .deb / .rpm Packaging ------------------------------------------
 
+toml_section_value() {
+    local section="$1"
+    local key="$2"
+    awk -v sec="$section" -v k="$key" '
+        { sub(/\r$/, "") }
+        /^\[/ { in_sec = ($0 == "[" sec "]"); next }
+        in_sec && $0 ~ "^" k "[[:space:]]*=" {
+            sub(/^[^"]*"/, "")
+            sub(/".*$/, "")
+            print
+            exit
+        }
+    ' "$PROJECT_ROOT/Cargo.toml"
+}
+
+build_deb_with_dpkg() {
+    local pkg_name pkg_version pkg_desc pkg_maintainer pkg_section pkg_priority arch
+    pkg_name="$(toml_section_value "package" "name")"
+    pkg_version="$(toml_section_value "package" "version")"
+    pkg_desc="$(toml_section_value "package" "description")"
+    pkg_maintainer="$(toml_section_value "package.metadata.deb" "maintainer")"
+    pkg_section="$(toml_section_value "package.metadata.deb" "section")"
+    pkg_priority="$(toml_section_value "package.metadata.deb" "priority")"
+
+    pkg_name="${pkg_name:-ai-usage-monitor}"
+    pkg_version="${pkg_version:-0.1.0}"
+    pkg_desc="${pkg_desc:-AI Usage Monitor}"
+    pkg_maintainer="${pkg_maintainer:-AI Usage Monitor Maintainers}"
+    pkg_section="${pkg_section:-utils}"
+    pkg_priority="${pkg_priority:-optional}"
+
+    if command -v dpkg >/dev/null 2>&1; then
+        arch="$(dpkg --print-architecture)"
+    else
+        case "$(uname -m)" in
+            x86_64)    arch="amd64" ;;
+            aarch64)   arch="arm64" ;;
+            armv7l)    arch="armhf" ;;
+            i386|i686) arch="i386" ;;
+            *)         arch="$(uname -m)" ;;
+        esac
+    fi
+
+    local deb_dir="$PROJECT_ROOT/target/debian"
+    mkdir -p "$deb_dir"
+    local deb_file="$deb_dir/${pkg_name}_${pkg_version}-1_${arch}.deb"
+
+    local stage_dir
+    stage_dir="$(mktemp -d)"
+    (
+        trap 'rm -rf "$stage_dir"' EXIT
+        mkdir -p "$stage_dir/DEBIAN" \
+                 "$stage_dir/usr/bin" \
+                 "$stage_dir/usr/share/applications"
+        chmod 0755 "$stage_dir" \
+                   "$stage_dir/DEBIAN" \
+                   "$stage_dir/usr" \
+                   "$stage_dir/usr/bin" \
+                   "$stage_dir/usr/share" \
+                   "$stage_dir/usr/share/applications"
+
+        install -m 0755 "$BUILT_BIN" "$stage_dir/usr/bin/$pkg_name"
+        install -m 0644 "$PROJECT_ROOT/packaging/ai-usage-monitor.desktop" \
+                "$stage_dir/usr/share/applications/ai-usage-monitor.desktop"
+
+        local extra_deps="libayatana-appindicator3-1 | libappindicator3-1"
+        local auto_deps=""
+        if command -v dpkg-shlibdeps >/dev/null 2>&1; then
+            mkdir -p "$stage_dir/.shlibs/debian"
+            printf 'Source: %s\n\nPackage: %s\nArchitecture: any\n' "$pkg_name" "$pkg_name" > "$stage_dir/.shlibs/debian/control"
+            local shlibs_out
+            shlibs_out="$(cd "$stage_dir/.shlibs" && dpkg-shlibdeps -O "$stage_dir/usr/bin/$pkg_name" 2>/dev/null || true)"
+            auto_deps="$(printf '%s\n' "$shlibs_out" | sed -n 's/^shlibs:Depends=//p')"
+            rm -rf "$stage_dir/.shlibs"
+        fi
+
+        local depends
+        if [[ -n "$auto_deps" ]]; then
+            depends="${auto_deps}, ${extra_deps}"
+        else
+            depends="libgtk-3-0t64 | libgtk-3-0, ${extra_deps}"
+        fi
+
+        local installed_size
+        installed_size="$(du -sk "$stage_dir/usr" | awk '{print $1}')"
+
+        cat > "$stage_dir/DEBIAN/control" <<EOF
+Package: $pkg_name
+Version: ${pkg_version}-1
+Architecture: $arch
+Maintainer: $pkg_maintainer
+Installed-Size: $installed_size
+Depends: $depends
+Section: $pkg_section
+Priority: $pkg_priority
+Description: $pkg_desc
+EOF
+        chmod 0644 "$stage_dir/DEBIAN/control"
+
+        local dpkg_help
+        dpkg_help="$(dpkg-deb --help 2>&1 || true)"
+        if [[ "$dpkg_help" == *"--root-owner-group"* ]]; then
+            dpkg-deb --root-owner-group --build "$stage_dir" "$deb_file" >/dev/null
+        else
+            dpkg-deb --build "$stage_dir" "$deb_file" >/dev/null
+        fi
+    )
+
+    cp -f "$deb_file" "$DIST_DIR/"
+    ok "Created .deb package: $DIST_DIR/$(basename "$deb_file")"
+}
+
 build_deb() {
     local strict="$1"
-    if ! cargo deb --version >/dev/null 2>&1; then
-        if [[ "$strict" == true ]]; then
-            err "cargo-deb is required for .deb packaging. Install it with: cargo install cargo-deb"
-            exit 1
+    if cargo deb --version >/dev/null 2>&1; then
+        info "==> Packaging .deb (via cargo-deb)..."
+        cargo deb --no-build --no-strip
+        local latest_deb
+        latest_deb="$(ls -t "$PROJECT_ROOT"/target/debian/*.deb 2>/dev/null | head -n 1 || true)"
+        if [[ -n "$latest_deb" ]]; then
+            cp -f "$latest_deb" "$DIST_DIR/"
+            ok "Created .deb package: $DIST_DIR/$(basename "$latest_deb")"
         fi
-        warn "Skipping .deb package: 'cargo-deb' is not installed (run: cargo install cargo-deb)."
         return 0
     fi
 
-    info "==> Packaging .deb..."
-    cargo deb --no-build --no-strip
-    local latest_deb
-    latest_deb="$(ls -t "$PROJECT_ROOT"/target/debian/*.deb 2>/dev/null | head -n 1 || true)"
-    if [[ -n "$latest_deb" ]]; then
-        cp -f "$latest_deb" "$DIST_DIR/"
-        ok "Created .deb package: $DIST_DIR/$(basename "$latest_deb")"
+    if command -v dpkg-deb >/dev/null 2>&1; then
+        info "==> Packaging .deb (via dpkg-deb)..."
+        build_deb_with_dpkg
+        return 0
     fi
+
+    if [[ "$strict" == true ]]; then
+        err "Neither 'cargo-deb' nor 'dpkg-deb' is available for .deb packaging. Install cargo-deb with: cargo install cargo-deb"
+        exit 1
+    fi
+    warn "Skipping .deb package: neither 'cargo-deb' nor 'dpkg-deb' is installed (run: cargo install cargo-deb)."
+    return 0
 }
 
 build_rpm() {
