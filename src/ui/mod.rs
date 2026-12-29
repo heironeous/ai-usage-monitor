@@ -368,7 +368,31 @@ impl UsageMonitorApp {
                     )
                 })
                 .collect();
-            lines.push(format!("{} — {}", p.provider.display_name(), parts.join(" | ")));
+            let mut line = format!("{} — {}", p.provider.display_name(), parts.join(" | "));
+            if p.is_throttled {
+                line.push_str(" [THROTTLED]");
+            }
+            if let Some(h) = snap.health_for(p.provider)
+                && h.level.is_incident()
+            {
+                line.push_str(&format!(" [{}]", h.level.short_label()));
+            }
+            let tel = snap.telemetry_for(p.provider);
+            if tel.today_total_tokens() > 0 {
+                line.push_str(&format!(
+                    " ({} tok today)",
+                    crate::telemetry::ProviderTelemetry::format_tokens(tel.today_total_tokens())
+                ));
+            }
+            lines.push(line);
+        }
+        if let Some(refill) = snap.next_refill(now) {
+            lines.push(format!(
+                "Next refill: {} {} in {}",
+                refill.provider.display_name(),
+                refill.window_short,
+                refill.countdown_stack(now).as_str()
+            ));
         }
         if lines.is_empty() {
             self.push_toast(true, "No active usage limits to copy yet".to_string());

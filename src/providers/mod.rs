@@ -3,12 +3,12 @@ pub mod chatgpt;
 pub mod claude;
 
 use crate::config::AppConfig;
-use crate::history::{UsageHistory, UsageSample};
+use crate::history::{DailyAnchor, UsageHistory, UsageSample};
 use crate::models::{
     AuthSource, CreditsInfo, ProviderId, ProviderSnapshot, ProviderStatus, ResetCreditsInfo,
     UsageBucket, WindowKind,
 };
-use chrono::{Duration, Utc};
+use chrono::{Datelike, Duration, Local, Utc};
 use reqwest::Client;
 use std::time::Instant;
 
@@ -242,6 +242,20 @@ pub fn demo_history() -> UsageHistory {
         "Weekly Limit",
         &[70.0, 69.0, 68.0, 67.0, 66.0, 65.0, 64.0, 63.0, 63.0, 62.0],
     );
+
+    let today_ord = Local::now().date_naive().num_days_from_ce();
+    let set_anchor = |hist: &mut UsageHistory, provider: ProviderId, label: &str, start: f32| {
+        hist.daily_anchors.entry(provider).or_default().insert(
+            label.to_string(),
+            DailyAnchor {
+                day_ordinal: today_ord,
+                start_remaining_percent: start,
+            },
+        );
+    };
+    set_anchor(&mut hist, ProviderId::Antigravity, "Gemini · Weekly", 74.0);
+    set_anchor(&mut hist, ProviderId::Claude, "Weekly All Models", 88.0);
+    set_anchor(&mut hist, ProviderId::ChatGpt, "Weekly Limit", 71.0);
 
     hist
 }

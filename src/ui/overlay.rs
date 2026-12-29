@@ -1,4 +1,4 @@
-use crate::history::{UsageHistory, UsageSample};
+use crate::history::{UsageHistory, UsageSample, STEADY_DAILY_WEEKLY_BUDGET_PCT};
 use crate::models::{
     read_dashboard_snapshot, ProviderId, ProviderSnapshot, ProviderStatus, StackStr, UsageBucket,
     WindowKind,
@@ -29,15 +29,17 @@ pub fn render(app: &mut UsageMonitorApp, _ctx: &egui::Context, ui: &mut egui::Ui
     let mut toggle_collapse: Option<usize> = None;
 
     let best_headroom = if app.config.show_best_headroom {
-        snapshot_state.best_headroom_provider()
+        snapshot_state.best_headroom_provider(now)
     } else {
         None
     };
+    let next_refill = snapshot_state.next_refill(now);
 
     let avail = ui.available_rect_before_wrap();
+    let has_rec_bar = best_headroom.is_some() || next_refill.is_some();
     let footer_h = if app.config.compact_mode {
         26.0_f32
-    } else if best_headroom.is_some() {
+    } else if has_rec_bar {
         52.0_f32
     } else {
         32.0_f32
@@ -135,11 +137,11 @@ pub fn render(app: &mut UsageMonitorApp, _ctx: &egui::Context, ui: &mut egui::Ui
     ui.scope_builder(egui::UiBuilder::new().max_rect(footer_rect), |ui| {
         ui.set_clip_rect(footer_rect);
 
-        // Optional "Best headroom" quick recommendation bar in expanded mode
-        if !app.config.compact_mode
-            && let Some((best_pid, best_rem)) = best_headroom {
-                let accent = provider_accent_color(best_pid);
-                ui.horizontal(|ui| {
+        // Optional "Best headroom" & "Next refill" recommendation bar in expanded mode
+        if !app.config.compact_mode && has_rec_bar {
+            ui.horizontal(|ui| {
+                if let Some((best_pid, best_rem)) = best_headroom {
+                    let accent = provider_accent_color(best_pid);
                     let (dot_rect, _) = ui.allocate_exact_size(vec2(7.0, 7.0), Sense::hover());
                     ui.painter().circle_filled(
                         dot_rect.center(),
@@ -148,19 +150,61 @@ pub fn render(app: &mut UsageMonitorApp, _ctx: &egui::Context, ui: &mut egui::Ui
                     );
                     ui.painter().circle_filled(dot_rect.center(), 2.1, accent);
                     ui.label(
-                        egui::RichText::new("Most headroom")
+                        egui::RichText::new("Headroom")
                             .size(10.0)
                             .color(palette.text_muted),
                     );
                     badge(
                         ui,
-                        &format!("{} · {:.0}%", best_pid.display_name(), best_rem),
+                        &format!("{} · {:.0}%", best_pid.short_label(), best_rem),
                         Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 36),
                         accent,
-                    );
-                });
-                ui.add_space(3.0);
-            }
+                    )
+                    .on_hover_text(format!(
+                        "Most sustainable headroom (reset- and outage-aware): {} ({:.0}% min remaining)",
+                        best_pid.display_name(),
+                        best_rem
+                    ));
+                }
+
+                if let Some(refill) = &next_refill {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let accent = provider_accent_color(refill.provider);
+                        let cd = refill.countdown_stack(now);
+                        let mut text = StackStr::<28>::new();
+                        let _ = write!(
+                            text,
+                            "{} {} · {}",
+                            refill.provider.short_label(),
+                            refill.window_short,
+                            cd.as_str()
+                        );
+                        badge(
+                            ui,
+                            text.as_str(),
+                            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 26),
+                            Color32::from_rgb(203, 213, 225),
+                        )
+                        .on_hover_ui(|ui| {
+                            let local = refill.resets_at.with_timezone(&Local).format("%H:%M");
+                            ui.label(format!(
+                                "Soonest quota refill: {} · {} ({:.0}% left)\nResets at {}",
+                                refill.provider.display_name(),
+                                refill.bucket_label,
+                                refill.remaining_percent,
+                                local
+                            ));
+                        });
+                        ui.label(
+                            egui::RichText::new("Refill")
+                                .size(9.5)
+                                .color(palette.text_muted),
+                        );
+                    });
+                }
+            });
+            ui.add_space(3.0);
+        }
 
         // Subtle hairline refresh-cycle progress bar above footer
         draw_refresh_progress_hairline(
@@ -448,7 +492,14 @@ fn render_compact_bucket_row(
     // Lazy tooltip: zero String allocations or forecast computation unless actually hovered.
     row_resp.response.on_hover_ui(|ui| {
         let forecast = history.forecast(provider, bucket, now);
-        ui.label(bucket_hover_tooltip(bucket, now, now_local, forecast.as_ref()));
+        let weekly_today = history.weekly_burn_today(provider, bucket, now);
+        ui.label(bucket_hover_tooltip(
+            bucket,
+            now,
+            now_local,
+            forecast.as_ref(),
+            weekly_today,
+        ));
     });
 }
 
@@ -901,11 +952,18 @@ fn render_expanded_bucket(
     let full_w = ui.available_width();
     let pace_mark = bucket.time_remaining_percent(now);
     let bar_resp = draw_usage_bar(ui, full_w, 8.0, rem, pace_mark, bar_col);
+    let weekly_today = history.weekly_burn_today(provider, bucket, now);
     bar_resp.on_hover_ui(|ui| {
         let fc = forecast
             .clone()
             .or_else(|| history.forecast(provider, bucket, now));
-        ui.label(bucket_hover_tooltip(bucket, now, now_local, fc.as_ref()));
+        ui.label(bucket_hover_tooltip(
+            bucket,
+            now,
+            now_local,
+            fc.as_ref(),
+            weekly_today,
+        ));
     });
     ui.add_space(2.5);
 
@@ -925,7 +983,26 @@ fn render_expanded_bucket(
         );
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if let Some(fc) = &forecast {
+            if let Some(burned) = weekly_today {
+                let over_steady = burned > STEADY_DAILY_WEEKLY_BUDGET_PCT;
+                let (bg, fg) = if over_steady {
+                    (
+                        Color32::from_rgba_unmultiplied(245, 158, 11, 34),
+                        Color32::from_rgb(252, 211, 77),
+                    )
+                } else {
+                    (
+                        Color32::from_rgba_unmultiplied(167, 139, 250, 28),
+                        Color32::from_rgb(196, 181, 253),
+                    )
+                };
+                let mut buf = StackStr::<16>::new();
+                let _ = write!(buf, "Today -{:.0}%", burned);
+                badge(ui, buf.as_str(), bg, fg).on_hover_text(format!(
+                    "Burned {:.1}% of weekly budget today (steady pace: {:.1}%/day)",
+                    burned, STEADY_DAILY_WEEKLY_BUDGET_PCT
+                ));
+            } else if let Some(fc) = &forecast {
                 let (bg, fg) = if fc.is_warning() {
                     (
                         Color32::from_rgba_unmultiplied(245, 158, 11, 34),
@@ -1192,6 +1269,7 @@ fn bucket_hover_tooltip(
     now: DateTime<Utc>,
     now_local: DateTime<Local>,
     forecast: Option<&crate::history::BurnForecast>,
+    weekly_burn_today: Option<f64>,
 ) -> String {
     let mut lines = vec![format!(
         "{} — {:.1}% left ({:.1}% used)",
@@ -1207,6 +1285,12 @@ fn bucket_hover_tooltip(
     }
     if let Some(pace) = bucket.pacing_summary(now) {
         lines.push(pace);
+    }
+    if let Some(burned) = weekly_burn_today {
+        lines.push(format!(
+            "Burned {:.1}% of weekly budget today (steady: {:.1}%/day)",
+            burned, STEADY_DAILY_WEEKLY_BUDGET_PCT
+        ));
     }
     if let Some(fc) = forecast {
         lines.push(fc.short_text());

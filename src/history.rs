@@ -1,11 +1,21 @@
-use crate::models::{ProviderId, ProviderSnapshot, UsageBucket};
-use chrono::{DateTime, Utc};
+use crate::models::{ProviderId, ProviderSnapshot, UsageBucket, WindowKind};
+use chrono::{DateTime, Datelike, Local, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 const MAX_SAMPLES_PER_BUCKET: usize = 60;
 const MIN_SAMPLE_SPACING_SECS: i64 = 45;
 const MAX_LOOKBACK_SECS: i64 = 3 * 3600; // Analyze burn rate over up to the last 3 hours
+/// Steady-state daily share of a 7-day rolling budget (100 / 7 ≈ 14.29%).
+pub const STEADY_DAILY_WEEKLY_BUDGET_PCT: f64 = 100.0 / 7.0;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct DailyAnchor {
+    /// Local calendar day ordinal (`NaiveDate::num_days_from_ce()`).
+    pub day_ordinal: i32,
+    /// Remaining % at the start of this local day (or immediately after a mid-day reset).
+    pub start_remaining_percent: f32,
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct UsageSample {
@@ -67,6 +77,8 @@ impl BurnForecast {
 #[serde(default)]
 pub struct UsageHistory {
     pub by_provider: BTreeMap<ProviderId, BTreeMap<String, Vec<UsageSample>>>,
+    /// Start-of-day remaining % anchors for weekly buckets so we can measure today's share of 7d budget.
+    pub daily_anchors: BTreeMap<ProviderId, BTreeMap<String, DailyAnchor>>,
 }
 
 impl UsageHistory {
@@ -76,10 +88,36 @@ impl UsageHistory {
             return false;
         }
         let ts = now.timestamp();
+        let today_ord = now.with_timezone(&Local).date_naive().num_days_from_ce();
         let mut recorded = false;
         let provider_map = self.by_provider.entry(snap.provider).or_default();
+        let anchor_map = self.daily_anchors.entry(snap.provider).or_default();
 
         for bucket in &snap.buckets {
+            let rem_f32 = bucket.remaining_percent as f32;
+
+            if bucket.window == WindowKind::Weekly && !bucket.window_inactive {
+                match anchor_map.get_mut(bucket.label.as_str()) {
+                    Some(anchor) if anchor.day_ordinal == today_ord => {
+                        // Reset jump mid-day -> re-anchor to post-reset level.
+                        if rem_f32 - anchor.start_remaining_percent > 12.0 {
+                            anchor.start_remaining_percent = rem_f32;
+                            recorded = true;
+                        }
+                    }
+                    _ => {
+                        anchor_map.insert(
+                            bucket.label.clone(),
+                            DailyAnchor {
+                                day_ordinal: today_ord,
+                                start_remaining_percent: rem_f32,
+                            },
+                        );
+                        recorded = true;
+                    }
+                }
+            }
+
             let entry = if let Some(existing) = provider_map.get_mut(bucket.label.as_str()) {
                 existing
             } else {
@@ -88,7 +126,6 @@ impl UsageHistory {
                     .or_insert_with(|| Vec::with_capacity(16))
             };
 
-            let rem_f32 = bucket.remaining_percent as f32;
             if let Some(last) = entry.last() {
                 let dt = ts - last.timestamp;
                 let dp = (rem_f32 - last.remaining_percent).abs();
@@ -109,6 +146,31 @@ impl UsageHistory {
             }
         }
         recorded
+    }
+
+    /// Return how many percentage points of a Weekly bucket have been burned since local midnight.
+    pub fn weekly_burn_today(
+        &self,
+        provider: ProviderId,
+        bucket: &UsageBucket,
+        now: DateTime<Utc>,
+    ) -> Option<f64> {
+        if bucket.window != WindowKind::Weekly || bucket.window_inactive {
+            return None;
+        }
+        let today_ord = now.with_timezone(&Local).date_naive().num_days_from_ce();
+        if let Some(anchor) = self
+            .daily_anchors
+            .get(&provider)
+            .and_then(|m| m.get(bucket.label.as_str()))
+            && anchor.day_ordinal == today_ord
+        {
+            let burned = (anchor.start_remaining_percent as f64) - bucket.remaining_percent;
+            if burned >= 0.5 {
+                return Some(burned);
+            }
+        }
+        None
     }
 
     /// Zero-allocation lookup of recorded samples for a provider bucket.
@@ -296,5 +358,53 @@ mod tests {
             }
             _ => panic!("expected SafeUntilReset"),
         }
+    }
+
+    #[test]
+    fn tracks_daily_share_of_weekly_budget_and_reanchors_after_reset() {
+        let now = Utc::now();
+        let mut hist = UsageHistory::default();
+
+        let make_weekly = |rem: f64| ProviderSnapshot {
+            provider: ProviderId::Claude,
+            status: ProviderStatus::Connected,
+            auth_source: None,
+            plan_name: None,
+            account_label: None,
+            buckets: vec![UsageBucket::from_remaining_fraction(
+                "Weekly All Models",
+                None,
+                WindowKind::Weekly,
+                rem / 100.0,
+                Some(now + Duration::hours(90)),
+            )],
+            credits: None,
+            is_throttled: false,
+            reset_credits: None,
+            poll_latency_ms: None,
+            backoff_until: None,
+            last_updated: Some(now),
+            last_error: None,
+        };
+
+        let s1 = make_weekly(82.0);
+        hist.record_snapshot(&s1, now - Duration::hours(2));
+        let s2 = make_weekly(64.0);
+        hist.record_snapshot(&s2, now - Duration::hours(1));
+
+        let burned = hist
+            .weekly_burn_today(ProviderId::Claude, &s2.buckets[0], now)
+            .expect("should report today's weekly burn");
+        assert!((burned - 18.0).abs() < 0.1);
+
+        // Weekly reset jumps back to 100% -> anchor resets and subsequent burn counts from 100%
+        let s3 = make_weekly(100.0);
+        hist.record_snapshot(&s3, now - Duration::minutes(15));
+        let s4 = make_weekly(96.0);
+        hist.record_snapshot(&s4, now);
+        let post_reset = hist
+            .weekly_burn_today(ProviderId::Claude, &s4.buckets[0], now)
+            .expect("should report post-reset burn");
+        assert!((post_reset - 4.0).abs() < 0.1);
     }
 }
