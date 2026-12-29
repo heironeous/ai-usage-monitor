@@ -172,14 +172,16 @@ Install GTK 3 development headers required to build the tray icon (`libayatana-a
 **Debian / Ubuntu:**
 ```bash
 sudo apt install libgtk-3-dev pkg-config libayatana-appindicator3-1
-cargo run --release --locked
+./build.sh --run
 ```
 
-**Fedora:**
+**Fedora / RHEL:**
 ```bash
 sudo dnf install gtk3-devel pkg-config libappindicator-gtk3
-cargo run --release --locked
+./build.sh --run
 ```
+
+`./build.sh` mirrors `build.ps1` (`--run`, `--open-folder`, `--stop-running`), automatically detects your OS and Linux distribution, places the release binary in `./dist/ai-usage-monitor`, and packages a `.deb` (Debian/Ubuntu, via `cargo-deb`) or `.rpm` (Fedora/RHEL/SUSE, via `cargo-generate-rpm`) when installed. You can also choose a format explicitly with `--deb`, `--rpm`, `--package both`, or `--no-package`.
 
 > **Linux transparency note:** Transparent frameless overlays work best on a composited X11 desktop or a Wayland compositor that supports transparency hints.
 

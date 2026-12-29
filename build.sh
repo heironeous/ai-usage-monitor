@@ -1,0 +1,337 @@
+#!/usr/bin/env bash
+#
+# Builds the Linux release executable for AI Usage Monitor, detects the host OS,
+# and optionally packages it as a .deb or .rpm in ./dist/.
+#
+# Mirrors build.ps1 on Windows with Linux OS detection & packaging support.
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$SCRIPT_DIR"
+
+RUN=false
+OPEN_FOLDER=false
+STOP_RUNNING=false
+PACKAGE_MODE="auto" # auto | deb | rpm | both | none
+
+usage() {
+    cat <<'EOF'
+Usage: ./build.sh [OPTIONS]
+
+Builds the release executable for AI Usage Monitor into ./dist/ai-usage-monitor
+and packages it for .deb or .rpm based on the detected Linux distribution.
+
+Options:
+  --run              Launch the built executable after building
+  --open-folder      Open the ./dist folder in the desktop file manager
+  --stop-running     Stop any running ai-usage-monitor process before copying
+  --package <MODE>   Packaging mode: auto (default), deb, rpm, both, or none
+  --deb              Shorthand for --package deb
+  --rpm              Shorthand for --package rpm
+  --no-package       Shorthand for --package none (binary only)
+  -h, --help         Show this help message
+EOF
+}
+
+# Colors (disabled automatically when stdout is not a TTY)
+if [[ -t 1 ]]; then
+    C_CYAN='\033[0;36m'
+    C_GREEN='\033[0;32m'
+    C_YELLOW='\033[0;33m'
+    C_RED='\033[0;31m'
+    C_GRAY='\033[0;90m'
+    C_RESET='\033[0m'
+else
+    C_CYAN=''
+    C_GREEN=''
+    C_YELLOW=''
+    C_RED=''
+    C_GRAY=''
+    C_RESET=''
+fi
+
+info()  { printf '%b%s%b\n' "$C_CYAN" "$*" "$C_RESET"; }
+ok()    { printf '%b%s%b\n' "$C_GREEN" "$*" "$C_RESET"; }
+warn()  { printf '%b%s%b\n' "$C_YELLOW" "$*" "$C_RESET"; }
+err()   { printf '%b%s%b\n' "$C_RED" "$*" "$C_RESET" >&2; }
+muted() { printf '%b%s%b\n' "$C_GRAY" "$*" "$C_RESET"; }
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --run)
+            RUN=true
+            shift
+            ;;
+        --open-folder)
+            OPEN_FOLDER=true
+            shift
+            ;;
+        --stop-running)
+            STOP_RUNNING=true
+            shift
+            ;;
+        --package)
+            if [[ $# -lt 2 ]]; then
+                err "Error: --package requires a value (auto, deb, rpm, both, or none)."
+                exit 2
+            fi
+            PACKAGE_MODE="$2"
+            shift 2
+            ;;
+        --package=*)
+            PACKAGE_MODE="${1#*=}"
+            shift
+            ;;
+        --deb)
+            PACKAGE_MODE="deb"
+            shift
+            ;;
+        --rpm)
+            PACKAGE_MODE="rpm"
+            shift
+            ;;
+        --no-package)
+            PACKAGE_MODE="none"
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            err "Unknown option: $1"
+            usage >&2
+            exit 2
+            ;;
+    esac
+done
+
+case "$PACKAGE_MODE" in
+    auto|deb|rpm|both|none) ;;
+    *)
+        err "Invalid --package value '$PACKAGE_MODE'. Expected: auto, deb, rpm, both, or none."
+        exit 2
+        ;;
+esac
+
+# --- OS & Distribution Detection ---------------------------------------------
+
+detect_linux_pkg_format() {
+    local os_release="${OS_RELEASE_FILE:-/etc/os-release}"
+    local id=""
+    local id_like=""
+    local pretty_name="Linux"
+
+    if [[ -r "$os_release" ]]; then
+        while IFS='=' read -r key val; do
+            val="${val%\"}"
+            val="${val#\"}"
+            val="${val%\'}"
+            val="${val#\'}"
+            case "$key" in
+                ID)          id="${val,,}" ;;
+                ID_LIKE)     id_like="${val,,}" ;;
+                PRETTY_NAME) pretty_name="$val" ;;
+            esac
+        done < "$os_release"
+    fi
+
+    DETECTED_DISTRO="$pretty_name"
+    local combined=" $id $id_like "
+
+    case "$id" in
+        debian|ubuntu|linuxmint|pop|elementary|zorin|kali|raspbian|mx|deepin|neon)
+            DETECTED_PKG_FORMAT="deb"
+            return 0
+            ;;
+        fedora|rhel|centos|rocky|almalinux|ol|opensuse*|sles|nobara|bazzite|mageia|amzn)
+            DETECTED_PKG_FORMAT="rpm"
+            return 0
+            ;;
+    esac
+
+    if [[ "$combined" == *" debian "* || "$combined" == *" ubuntu "* ]]; then
+        DETECTED_PKG_FORMAT="deb"
+        return 0
+    fi
+    if [[ "$combined" == *" fedora "* || "$combined" == *" rhel "* || "$combined" == *" suse "* || "$combined" == *" centos "* ]]; then
+        DETECTED_PKG_FORMAT="rpm"
+        return 0
+    fi
+
+    if command -v dpkg-deb >/dev/null 2>&1; then
+        DETECTED_PKG_FORMAT="deb"
+        return 0
+    fi
+    if command -v rpmbuild >/dev/null 2>&1; then
+        DETECTED_PKG_FORMAT="rpm"
+        return 0
+    fi
+
+    DETECTED_PKG_FORMAT="unsupported"
+}
+
+KERNEL_NAME="${BUILD_SH_UNAME:-$(uname -s)}"
+DETECTED_DISTRO="$KERNEL_NAME"
+DETECTED_PKG_FORMAT="unsupported"
+
+if [[ "$KERNEL_NAME" != "Linux" ]]; then
+    warn "Platform '$KERNEL_NAME' is not supported yet."
+    case "$KERNEL_NAME" in
+        MINGW*|MSYS*|CYGWIN*)
+            muted "    On Windows, please run .\\build.ps1 in PowerShell instead."
+            ;;
+    esac
+    exit 1
+fi
+
+detect_linux_pkg_format
+
+# Allow dry-run OS detection checks (used for automated verification)
+if [[ "${BUILD_SH_DETECT_ONLY:-0}" == "1" ]]; then
+    echo "kernel=$KERNEL_NAME distro=$DETECTED_DISTRO format=$DETECTED_PKG_FORMAT"
+    if [[ "$PACKAGE_MODE" == "auto" && "$DETECTED_PKG_FORMAT" == "unsupported" ]]; then
+        warn "Packaging for '$DETECTED_DISTRO' is not supported yet."
+    fi
+    exit 0
+fi
+
+# --- Preflight Checks --------------------------------------------------------
+
+cd "$PROJECT_ROOT"
+
+info "==> Building AI Usage Monitor (release) on $DETECTED_DISTRO..."
+
+if ! command -v cargo >/dev/null 2>&1; then
+    err "Rust 'cargo' was not found on PATH. Install Rust from https://rustup.rs/ first."
+    exit 1
+fi
+
+if ! command -v pkg-config >/dev/null 2>&1 || ! pkg-config --exists gtk+-3.0 2>/dev/null; then
+    err "Missing required Linux GTK 3 development libraries (pkg-config / gtk+-3.0)."
+    case "$DETECTED_PKG_FORMAT" in
+        deb) muted "    Install with: sudo apt install libgtk-3-dev pkg-config libayatana-appindicator3-1" ;;
+        rpm) muted "    Install with: sudo dnf install gtk3-devel pkg-config libappindicator-gtk3" ;;
+        *)   muted "    Install your distribution's GTK 3 development headers, pkg-config, and appindicator3." ;;
+    esac
+    exit 1
+fi
+
+# --- Build Release Binary ----------------------------------------------------
+
+cargo build --release --locked
+
+BUILT_BIN="$PROJECT_ROOT/target/release/ai-usage-monitor"
+if [[ ! -f "$BUILT_BIN" ]]; then
+    err "Expected executable not found at $BUILT_BIN"
+    exit 1
+fi
+
+DIST_DIR="$PROJECT_ROOT/dist"
+mkdir -p "$DIST_DIR"
+OUT_BIN="$DIST_DIR/ai-usage-monitor"
+
+if [[ "$STOP_RUNNING" == true ]]; then
+    pkill -x "ai-usage-monitor" 2>/dev/null || true
+    sleep 0.3
+fi
+
+if ! cp -f "$BUILT_BIN" "$OUT_BIN"; then
+    err "Could not overwrite $OUT_BIN (is AI Usage Monitor currently running?)."
+    muted "    Quit it from the system tray or re-run with --stop-running."
+    exit 1
+fi
+chmod +x "$OUT_BIN"
+
+SIZE_HUMAN="$(du -h "$OUT_BIN" | awk '{print $1}')"
+echo ""
+ok "Build succeeded! ($SIZE_HUMAN)"
+warn "Run directly: $OUT_BIN"
+
+# --- Optional .deb / .rpm Packaging ------------------------------------------
+
+build_deb() {
+    local strict="$1"
+    if ! cargo deb --version >/dev/null 2>&1; then
+        if [[ "$strict" == true ]]; then
+            err "cargo-deb is required for .deb packaging. Install it with: cargo install cargo-deb"
+            exit 1
+        fi
+        warn "Skipping .deb package: 'cargo-deb' is not installed (run: cargo install cargo-deb)."
+        return 0
+    fi
+
+    info "==> Packaging .deb..."
+    cargo deb --no-build --no-strip
+    local latest_deb
+    latest_deb="$(ls -t "$PROJECT_ROOT"/target/debian/*.deb 2>/dev/null | head -n 1 || true)"
+    if [[ -n "$latest_deb" ]]; then
+        cp -f "$latest_deb" "$DIST_DIR/"
+        ok "Created .deb package: $DIST_DIR/$(basename "$latest_deb")"
+    fi
+}
+
+build_rpm() {
+    local strict="$1"
+    if ! cargo generate-rpm --version >/dev/null 2>&1; then
+        if [[ "$strict" == true ]]; then
+            err "cargo-generate-rpm is required for .rpm packaging. Install it with: cargo install cargo-generate-rpm"
+            exit 1
+        fi
+        warn "Skipping .rpm package: 'cargo-generate-rpm' is not installed (run: cargo install cargo-generate-rpm)."
+        return 0
+    fi
+
+    info "==> Packaging .rpm..."
+    cargo generate-rpm
+    local latest_rpm
+    latest_rpm="$(ls -t "$PROJECT_ROOT"/target/generate-rpm/*.rpm 2>/dev/null | head -n 1 || true)"
+    if [[ -n "$latest_rpm" ]]; then
+        cp -f "$latest_rpm" "$DIST_DIR/"
+        ok "Created .rpm package: $DIST_DIR/$(basename "$latest_rpm")"
+    fi
+}
+
+case "$PACKAGE_MODE" in
+    none)
+        ;;
+    deb)
+        build_deb true
+        ;;
+    rpm)
+        build_rpm true
+        ;;
+    both)
+        build_deb true
+        build_rpm true
+        ;;
+    auto)
+        case "$DETECTED_PKG_FORMAT" in
+            deb)
+                build_deb false
+                ;;
+            rpm)
+                build_rpm false
+                ;;
+            *)
+                warn "Packaging for platform '$DETECTED_DISTRO' is not supported yet."
+                ;;
+        esac
+        ;;
+esac
+
+# --- Post-Build Actions ------------------------------------------------------
+
+if [[ "$OPEN_FOLDER" == true ]]; then
+    if command -v xdg-open >/dev/null 2>&1; then
+        xdg-open "$DIST_DIR" >/dev/null 2>&1 &
+    else
+        warn "Could not open folder automatically ('xdg-open' not found)."
+    fi
+fi
+
+if [[ "$RUN" == true ]]; then
+    info "Launching AI Usage Monitor..."
+    nohup "$OUT_BIN" >/dev/null 2>&1 &
+fi
