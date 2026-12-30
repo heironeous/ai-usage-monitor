@@ -1030,6 +1030,66 @@ fn render_rgba_from_sig(sig: IconSignature) -> Vec<u8> {
     rgba
 }
 
+/// Render a crisp 64×64 RGBA application icon for the OS window (`_NET_WM_ICON` on X11,
+/// taskbar/Alt-Tab icon on Windows) matching the 3-bar rounded glass tile design.
+pub fn default_window_icon() -> egui::IconData {
+    const W: usize = 64;
+    const H: usize = 64;
+    let mut rgba = vec![0u8; W * H * 4];
+
+    for y in 0..H {
+        for x in 0..W {
+            let idx = (y * W + x) * 4;
+            let fx = x as f32 + 0.5;
+            let fy = y as f32 + 0.5;
+
+            let dx = (fx - 32.0).abs() - 18.0;
+            let dy = (fy - 32.0).abs() - 18.0;
+            let dist = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - 10.0;
+
+            if dist <= 0.5 {
+                let coverage = (0.5 - dist).clamp(0.0, 1.0);
+                let (r, g, b) = if dist > -3.0 {
+                    (94u8, 114u8, 148u8)
+                } else {
+                    (15u8, 22u8, 36u8)
+                };
+                rgba[idx] = r;
+                rgba[idx + 1] = g;
+                rgba[idx + 2] = b;
+                rgba[idx + 3] = (coverage * 255.0).round() as u8;
+            }
+        }
+    }
+
+    const TRACK_START: usize = 13;
+    const TRACK_END: usize = 50;
+    const BARS: [(usize, usize, usize, (u8, u8, u8)); 3] = [
+        (15, 22, 43, (99, 179, 255)),  // Antigravity
+        (28, 35, 36, (245, 158, 107)), // Claude
+        (41, 48, 47, (52, 211, 153)),  // ChatGPT
+    ];
+
+    for &(y0, y1, fill_end, rgb) in &BARS {
+        for y in y0..=y1 {
+            for x in TRACK_START..=TRACK_END {
+                let idx = (y * W + x) * 4;
+                let (r, g, b) = if x <= fill_end { rgb } else { (40, 50, 72) };
+                rgba[idx] = r;
+                rgba[idx + 1] = g;
+                rgba[idx + 2] = b;
+                rgba[idx + 3] = 255;
+            }
+        }
+    }
+
+    egui::IconData {
+        rgba,
+        width: W as u32,
+        height: H as u32,
+    }
+}
+
 #[cfg(target_os = "windows")]
 fn render_tray_icon_from_sig(sig: IconSignature) -> Result<Icon, tray_icon::BadIcon> {
     Icon::from_rgba(render_rgba_from_sig(sig), ICON_W as u32, ICON_H as u32)
@@ -1038,6 +1098,22 @@ fn render_tray_icon_from_sig(sig: IconSignature) -> Result<Icon, tray_icon::BadI
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_window_icon_has_expected_dimensions_and_opaque_bars() {
+        let icon = default_window_icon();
+        assert_eq!(icon.width, 64);
+        assert_eq!(icon.height, 64);
+        assert_eq!(icon.rgba.len(), 64 * 64 * 4);
+        // Corner pixel should be transparent outside rounded tile
+        assert_eq!(icon.rgba[3], 0);
+        // Center pixel on Claude bar should be opaque Claude accent
+        let center_idx = (31 * 64 + 20) * 4;
+        assert_eq!(
+            &icon.rgba[center_idx..center_idx + 4],
+            &[245, 158, 107, 255]
+        );
+    }
 
     #[test]
     fn icon_signature_deduplicates_sub_pixel_changes() {

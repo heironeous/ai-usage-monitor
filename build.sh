@@ -263,13 +263,20 @@ warn "Run directly: $OUT_BIN"
 if [[ "$INSTALL" == true ]]; then
     LOCAL_BIN_DIR="${HOME}/.local/bin"
     LOCAL_APP_DIR="${HOME}/.local/share/applications"
-    mkdir -p "$LOCAL_BIN_DIR" "$LOCAL_APP_DIR"
+    LOCAL_ICON_DIR="${HOME}/.local/share/icons/hicolor/scalable/apps"
+    mkdir -p "$LOCAL_BIN_DIR" "$LOCAL_APP_DIR" "$LOCAL_ICON_DIR"
 
     INSTALLED_BIN="${LOCAL_BIN_DIR}/ai-usage-monitor"
     TMP_INST="${INSTALLED_BIN}.tmp.$$"
     cp -f "$OUT_BIN" "$TMP_INST"
     chmod 755 "$TMP_INST"
     mv -f "$TMP_INST" "$INSTALLED_BIN"
+
+    ICON_SRC="${PROJECT_ROOT}/packaging/ai-usage-monitor.svg"
+    ICON_DST="${LOCAL_ICON_DIR}/ai-usage-monitor.svg"
+    if [[ -f "$ICON_SRC" ]]; then
+        install -m 0644 "$ICON_SRC" "$ICON_DST"
+    fi
 
     DESKTOP_SRC="${PROJECT_ROOT}/packaging/ai-usage-monitor.desktop"
     DESKTOP_DST="${LOCAL_APP_DIR}/ai-usage-monitor.desktop"
@@ -278,8 +285,16 @@ if [[ "$INSTALL" == true ]]; then
         chmod 644 "$DESKTOP_DST"
     fi
 
+    if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+        gtk-update-icon-cache -f -t "${HOME}/.local/share/icons/hicolor" >/dev/null 2>&1 || true
+    fi
+    if command -v update-desktop-database >/dev/null 2>&1; then
+        update-desktop-database "$LOCAL_APP_DIR" >/dev/null 2>&1 || true
+    fi
+
     ok "Installed to: ${INSTALLED_BIN}"
     muted "    Desktop launcher: ${DESKTOP_DST}"
+    muted "    Application icon: ${ICON_DST}"
 fi
 
 # --- Optional .deb / .rpm Packaging ------------------------------------------
@@ -337,17 +352,24 @@ build_deb_with_dpkg() {
         trap 'rm -rf "$stage_dir"' EXIT
         mkdir -p "$stage_dir/DEBIAN" \
                  "$stage_dir/usr/bin" \
-                 "$stage_dir/usr/share/applications"
+                 "$stage_dir/usr/share/applications" \
+                 "$stage_dir/usr/share/icons/hicolor/scalable/apps"
         chmod 0755 "$stage_dir" \
                    "$stage_dir/DEBIAN" \
                    "$stage_dir/usr" \
                    "$stage_dir/usr/bin" \
                    "$stage_dir/usr/share" \
-                   "$stage_dir/usr/share/applications"
+                   "$stage_dir/usr/share/applications" \
+                   "$stage_dir/usr/share/icons" \
+                   "$stage_dir/usr/share/icons/hicolor" \
+                   "$stage_dir/usr/share/icons/hicolor/scalable" \
+                   "$stage_dir/usr/share/icons/hicolor/scalable/apps"
 
         install -m 0755 "$BUILT_BIN" "$stage_dir/usr/bin/$pkg_name"
         install -m 0644 "$PROJECT_ROOT/packaging/ai-usage-monitor.desktop" \
                 "$stage_dir/usr/share/applications/ai-usage-monitor.desktop"
+        install -m 0644 "$PROJECT_ROOT/packaging/ai-usage-monitor.svg" \
+                "$stage_dir/usr/share/icons/hicolor/scalable/apps/ai-usage-monitor.svg"
 
         local auto_deps=""
         if command -v dpkg-shlibdeps >/dev/null 2>&1; then
@@ -460,6 +482,8 @@ build_rpm_with_rpmbuild() {
         install -m 0755 "$BUILT_BIN" "$top_dir/SOURCES/$pkg_name"
         install -m 0644 "$PROJECT_ROOT/packaging/ai-usage-monitor.desktop" \
                 "$top_dir/SOURCES/ai-usage-monitor.desktop"
+        install -m 0644 "$PROJECT_ROOT/packaging/ai-usage-monitor.svg" \
+                "$top_dir/SOURCES/ai-usage-monitor.svg"
 
         local spec_file="$top_dir/SPECS/${pkg_name}.spec"
         cat > "$spec_file" <<EOF
@@ -480,13 +504,16 @@ $rpm_desc
 %install
 mkdir -p "%{buildroot}/usr/bin"
 mkdir -p "%{buildroot}/usr/share/applications"
+mkdir -p "%{buildroot}/usr/share/icons/hicolor/scalable/apps"
 install -m 0755 "%{_sourcedir}/$pkg_name" "%{buildroot}/usr/bin/$pkg_name"
 install -m 0644 "%{_sourcedir}/ai-usage-monitor.desktop" "%{buildroot}/usr/share/applications/ai-usage-monitor.desktop"
+install -m 0644 "%{_sourcedir}/ai-usage-monitor.svg" "%{buildroot}/usr/share/icons/hicolor/scalable/apps/ai-usage-monitor.svg"
 
 %files
 %defattr(-,root,root,-)
 %attr(0755,root,root) /usr/bin/$pkg_name
 %attr(0644,root,root) /usr/share/applications/ai-usage-monitor.desktop
+%attr(0644,root,root) /usr/share/icons/hicolor/scalable/apps/ai-usage-monitor.svg
 EOF
 
         local rpmbuild_args=(
@@ -553,6 +580,7 @@ build_rpm_with_builtin() {
         --description "$pkg_desc" \
         --bin "$BUILT_BIN" \
         --desktop "$PROJECT_ROOT/packaging/ai-usage-monitor.desktop" \
+        --icon "$PROJECT_ROOT/packaging/ai-usage-monitor.svg" \
         --output "$rpm_file" \
         --auto-req
 

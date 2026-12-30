@@ -165,6 +165,7 @@ fn main() -> eframe::Result<()> {
     let mut viewport = ViewportBuilder::default()
         .with_app_id("ai-usage-monitor")
         .with_title("AI Usage Monitor")
+        .with_icon(Arc::new(tray::default_window_icon()))
         .with_inner_size(initial_size)
         .with_min_inner_size([250.0, 140.0])
         .with_resizable(true)
@@ -257,8 +258,17 @@ fn main() -> eframe::Result<()> {
         };
 
         if prefer_x11 {
+            // Work around an egui-winit 0.31 bug: ViewportBuilder::with_app_id calls
+            // WindowAttributesExtWayland::with_name(app_id, ""), which shares winit's
+            // platform_specific.name with X11 and sets WM_CLASS to ("", "ai-usage-monitor").
+            // GNOME Shell then matches the empty instance name "" against any .desktop file
+            // with an empty `StartupWMClass=` (such as org.remmina.Remmina.desktop).
+            // Leaving app_id unset on X11 lets winit set WM_CLASS from argv[0] to
+            // ("ai-usage-monitor", "ai-usage-monitor") before mapping the window.
+            let mut x11_viewport = viewport.clone();
+            x11_viewport.app_id = None;
             let x11_options = eframe::NativeOptions {
-                viewport: viewport.clone(),
+                viewport: x11_viewport,
                 event_loop_builder: Some(Box::new(|builder| {
                     use winit::platform::x11::EventLoopBuilderExtX11;
                     builder.with_x11();

@@ -66,10 +66,12 @@ depends = "$auto"
 assets = [
     ["target/release/ai-usage-monitor", "usr/bin/", "755"],
     ["packaging/ai-usage-monitor.desktop", "usr/share/applications/", "644"],
+    ["packaging/ai-usage-monitor.svg", "usr/share/icons/hicolor/scalable/apps/", "644"],
 ]
 
 [package.metadata.generate-rpm]
 assets = [
     { source = "target/release/ai-usage-monitor", dest = "/usr/bin/ai-usage-monitor", mode = "755" },
     { source = "packaging/ai-usage-monitor.desktop", dest = "/usr/share/applications/ai-usage-monitor.desktop", mode = "644" },
+    { source = "packaging/ai-usage-monitor.svg", dest = "/usr/share/icons/hicolor/scalable/apps/ai-usage-monitor.svg", mode = "644" },
 ]

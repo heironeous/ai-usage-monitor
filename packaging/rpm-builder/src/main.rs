@@ -15,6 +15,7 @@ struct Args {
     description: String,
     bin_path: PathBuf,
     desktop_path: PathBuf,
+    icon_path: Option<PathBuf>,
     output_path: PathBuf,
     auto_req: bool,
 }
@@ -29,6 +30,7 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<Args, String> {
     let mut description = None;
     let mut bin_path = None;
     let mut desktop_path = None;
+    let mut icon_path = None;
     let mut output_path = None;
     let mut auto_req = false;
 
@@ -48,6 +50,11 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<Args, String> {
             "--desktop" => {
                 desktop_path = Some(PathBuf::from(
                     it.next().ok_or("missing value for --desktop")?,
+                ))
+            }
+            "--icon" => {
+                icon_path = Some(PathBuf::from(
+                    it.next().ok_or("missing value for --icon")?,
                 ))
             }
             "--output" => {
@@ -73,6 +80,7 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<Args, String> {
         description,
         bin_path: bin_path.ok_or("missing required --bin")?,
         desktop_path: desktop_path.ok_or("missing required --desktop")?,
+        icon_path,
         output_path: output_path.ok_or("missing required --output")?,
         auto_req,
     })
@@ -149,6 +157,17 @@ fn build_rpm(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
                 .group("root"),
         )?;
 
+    if let Some(icon_path) = &args.icon_path {
+        let icon_dest = format!("/usr/share/icons/hicolor/scalable/apps/{}.svg", args.name);
+        builder.with_file(
+            icon_path,
+            FileOptions::new(&icon_dest)
+                .permissions(0o644)
+                .user("root")
+                .group("root"),
+        )?;
+    }
+
     if args.auto_req {
         for dep in detect_elf_requires(&args.bin_path, &args.arch) {
             builder.requires(Dependency::any(dep));
@@ -199,6 +218,7 @@ mod tests {
 
         let bin_file = tmp.join("ai-usage-monitor");
         let desktop_file = tmp.join("ai-usage-monitor.desktop");
+        let icon_file = tmp.join("ai-usage-monitor.svg");
         let out_rpm = tmp.join("ai-usage-monitor-0.1.0-1.x86_64.rpm");
 
         fs::write(&bin_file, b"\x7fELFdummy-binary-payload").unwrap();
@@ -207,6 +227,7 @@ mod tests {
             b"[Desktop Entry]\nType=Application\nName=AI Usage Monitor\n",
         )
         .unwrap();
+        fs::write(&icon_file, b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>").unwrap();
 
         let args = Args {
             name: "ai-usage-monitor".into(),
@@ -218,6 +239,7 @@ mod tests {
             description: "Cross-platform HUD overlay".into(),
             bin_path: bin_file,
             desktop_path: desktop_file,
+            icon_path: Some(icon_file),
             output_path: out_rpm.clone(),
             auto_req: false,
         };
@@ -241,6 +263,11 @@ mod tests {
             paths
                 .iter()
                 .any(|p| p == "/usr/share/applications/ai-usage-monitor.desktop")
+        );
+        assert!(
+            paths
+                .iter()
+                .any(|p| p == "/usr/share/icons/hicolor/scalable/apps/ai-usage-monitor.svg")
         );
 
         let _ = fs::remove_dir_all(&tmp);

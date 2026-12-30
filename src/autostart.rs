@@ -46,7 +46,7 @@ pub fn set_start_on_login(enabled: bool) -> Result<()> {
             std::fs::create_dir_all(&autostart_dir)?;
             let exe = std::env::current_exe().context("resolve current executable path")?;
             let content = format!(
-                "[Desktop Entry]\nType=Application\nName=AI Usage Monitor\nExec=\"{}\"\nX-GNOME-Autostart-enabled=true\n",
+                "[Desktop Entry]\nType=Application\nName=AI Usage Monitor\nExec=\"{}\"\nIcon=ai-usage-monitor\nStartupWMClass=ai-usage-monitor\nX-GNOME-Autostart-enabled=true\n",
                 exe.display()
             );
             std::fs::write(&desktop_file, content)
