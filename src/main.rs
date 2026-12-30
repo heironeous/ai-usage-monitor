@@ -6,6 +6,7 @@ mod config;
 mod history;
 mod instance;
 mod models;
+mod net;
 mod notify;
 mod poller;
 mod providers;
@@ -20,9 +21,45 @@ use crate::poller::SharedRepaintHandle;
 use crate::tray::TrayCheckState;
 use crate::ui::UsageMonitorApp;
 use chrono::{Duration as ChronoDuration, Utc};
-use egui::{ViewportBuilder, WindowLevel};
+use eframe::egui::{ViewportBuilder, WindowLevel};
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc};
+
+struct StderrLogger {
+    max_level: log::LevelFilter,
+}
+
+impl log::Log for StderrLogger {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        metadata.level() <= self.max_level
+            && (metadata.target().starts_with("ai_usage_monitor")
+                || metadata.level() <= log::Level::Warn)
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if self.enabled(record.metadata()) {
+            eprintln!(
+                "[{} {}] {}",
+                record.level(),
+                record.target(),
+                record.args()
+            );
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+fn init_logger() {
+    let max_level = std::env::var("RUST_LOG")
+        .ok()
+        .and_then(|v| v.trim().parse::<log::LevelFilter>().ok())
+        .unwrap_or(log::LevelFilter::Info);
+    let logger = Box::leak(Box::new(StderrLogger { max_level }));
+    if log::set_logger(logger).is_ok() {
+        log::set_max_level(max_level);
+    }
+}
 
 struct CliArgs {
     demo: bool,
@@ -59,11 +96,7 @@ fn parse_cli_args() -> CliArgs {
 }
 
 fn main() -> eframe::Result<()> {
-    let max_level = std::env::var("RUST_LOG")
-        .ok()
-        .and_then(|v| v.trim().parse::<tracing::metadata::LevelFilter>().ok())
-        .unwrap_or(tracing::metadata::LevelFilter::INFO);
-    tracing_subscriber::fmt().with_max_level(max_level).init();
+    init_logger();
 
     let cli = parse_cli_args();
     let is_preview = cli.demo || cli.screenshot.is_some();
@@ -84,7 +117,7 @@ fn main() -> eframe::Result<()> {
             InstanceLock::Primary(listener) => Some(listener),
             InstanceLock::Unavailable => None,
             InstanceLock::SecondaryNotified => {
-                tracing::info!("Forwarded {ipc_cmd:?} to running AI Usage Monitor instance");
+                log::info!("Forwarded {ipc_cmd:?} to running AI Usage Monitor instance");
                 return Ok(());
             }
         }
@@ -118,9 +151,16 @@ fn main() -> eframe::Result<()> {
         click_through: cfg.click_through,
         global_hotkey_enabled: cfg.global_hotkey_enabled,
     };
-    let tray_controller = tray::init_tray(repaint_handle.clone(), initial_checks);
+    let mut tray_controller = tray::init_tray(repaint_handle.clone(), initial_checks);
 
     let (poller_tx, feedback_rx) = if is_preview {
+        // Skip spawning a D-Bus tray thread during headless screenshot capture.
+        #[cfg(target_os = "linux")]
+        if cli.screenshot.is_none()
+            && let Some(tray_task) = tray_controller.take_linux_tray_task()
+        {
+            tray_task.spawn_standalone_thread();
+        }
         // Hydrate purely in-memory realistic demo data without touching disk or real accounts.
         let now = Utc::now();
         mutate_dashboard_state(&shared_state, |guard| {
@@ -138,6 +178,8 @@ fn main() -> eframe::Result<()> {
         let (_fb_tx, fb_rx) = mpsc::channel();
         (tx, fb_rx)
     } else {
+        #[cfg(target_os = "linux")]
+        let linux_tray_task = tray_controller.take_linux_tray_task();
         let (tx, fb_rx) = poller::spawn_background_runtime(
             cfg.clone(),
             shared_state.clone(),
@@ -145,6 +187,8 @@ fn main() -> eframe::Result<()> {
             tray_controller.update_sender.clone(),
             instance_listener,
             tray_controller.action_tx.clone(),
+            #[cfg(target_os = "linux")]
+            linux_tray_task,
         );
         tray::attach_poller_sender(tx.clone());
         (tx, fb_rx)
@@ -282,7 +326,7 @@ fn main() -> eframe::Result<()> {
                         && has_wayland
                         && forced_backend.as_deref() != Some("x11") =>
                 {
-                    tracing::warn!(
+                    log::warn!(
                         "X11/XWayland backend unavailable ({err}); falling back to Wayland"
                     );
                 }

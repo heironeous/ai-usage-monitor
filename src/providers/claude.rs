@@ -2,8 +2,9 @@ use crate::auth::claude as claude_auth;
 use crate::models::{
     AuthSource, CreditsInfo, ProviderId, ProviderSnapshot, ProviderStatus, UsageBucket, WindowKind,
 };
+use crate::net::{self, MAX_API_BODY_BYTES};
 use crate::providers::truncate;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use reqwest::{Client, StatusCode};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -113,13 +114,13 @@ pub async fn fetch(client: &Client) -> ProviderSnapshot {
 
         let status = resp.status();
         if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
-            let body = resp.text().await.unwrap_or_default();
+            let body = net::read_response_text(resp, MAX_API_BODY_BYTES)
+                .await
+                .unwrap_or_default();
             let detail = extract_anthropic_error(&body);
-            tracing::warn!(
-                source = ?creds.source,
-                %status,
-                %detail,
-                "Claude usage endpoint rejected credentials"
+            log::warn!(
+                "Claude usage endpoint rejected credentials (source={:?}, status={status}, detail={detail})",
+                creds.source
             );
             let msg = if detail.is_empty() {
                 format!("Claude authorization rejected ({status}). Please sign in again.")
@@ -132,17 +133,27 @@ pub async fn fetch(client: &Client) -> ProviderSnapshot {
         }
 
         if status == StatusCode::TOO_MANY_REQUESTS {
-            let body = resp.text().await.unwrap_or_default();
+            let backoff_secs = net::parse_retry_after_secs(resp.headers(), 30, 900).unwrap_or(300);
+            let body = net::read_response_text(resp, MAX_API_BODY_BYTES)
+                .await
+                .unwrap_or_default();
             let detail = extract_anthropic_error(&body);
-            tracing::warn!(%detail, "Claude usage endpoint returned HTTP 429");
-            return error_snapshot(
+            log::warn!("Claude usage endpoint returned HTTP 429 (retry_after={backoff_secs}s, detail={detail})");
+            let mut snap = error_snapshot(
                 creds.source,
-                "Claude rate-limited (HTTP 429) — backing off for 5m.".to_string(),
+                format!(
+                    "Claude rate-limited (HTTP 429) — backing off for {}m.",
+                    (backoff_secs / 60).max(1)
+                ),
             );
+            snap.backoff_until = Some(Utc::now() + ChronoDuration::seconds(backoff_secs as i64));
+            return snap;
         }
 
         if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
+            let body = net::read_response_text(resp, MAX_API_BODY_BYTES)
+                .await
+                .unwrap_or_default();
             let detail = extract_anthropic_error(&body);
             return error_snapshot(
                 creds.source,
@@ -150,7 +161,7 @@ pub async fn fetch(client: &Client) -> ProviderSnapshot {
             );
         }
 
-        let body = match resp.text().await {
+        let body = match net::read_response_bytes(resp, MAX_API_BODY_BYTES).await {
             Ok(b) => b,
             Err(err) => {
                 return error_snapshot(creds.source, format!("Read Claude body failed: {err}"));
@@ -169,7 +180,7 @@ pub async fn fetch(client: &Client) -> ProviderSnapshot {
             }
         }
 
-        return match parse_claude_usage_json(&body, creds.source.clone(), plan_name, account_label)
+        return match parse_claude_usage_bytes(&body, creds.source.clone(), plan_name, account_label)
         {
             Ok(snap) => snap,
             Err(err) => error_snapshot(creds.source, err),
@@ -207,11 +218,10 @@ async fn fetch_profile_cached(client: &Client, access_token: &str) -> CachedClau
         .send()
         .await
     {
-        Ok(resp) if resp.status().is_success() => resp
-            .text()
+        Ok(resp) if resp.status().is_success() => net::read_response_bytes(resp, MAX_API_BODY_BYTES)
             .await
             .ok()
-            .map(|b| parse_claude_profile_json(&b))
+            .map(|b| parse_claude_profile_bytes(&b))
             .unwrap_or_default(),
         _ => CachedClaudeProfile::default(),
     };
@@ -225,8 +235,8 @@ async fn fetch_profile_cached(client: &Client, access_token: &str) -> CachedClau
     profile
 }
 
-fn parse_claude_profile_json(raw: &str) -> CachedClaudeProfile {
-    let Ok(parsed) = serde_json::from_str::<ClaudeProfileResponse>(raw) else {
+fn parse_claude_profile_bytes(raw: &[u8]) -> CachedClaudeProfile {
+    let Ok(parsed) = serde_json::from_slice::<ClaudeProfileResponse>(raw) else {
         return CachedClaudeProfile::default();
     };
     let account_label = parsed
@@ -248,6 +258,11 @@ fn parse_claude_profile_json(raw: &str) -> CachedClaudeProfile {
         plan_name,
         account_label,
     }
+}
+
+#[cfg(test)]
+fn parse_claude_profile_json(raw: &str) -> CachedClaudeProfile {
+    parse_claude_profile_bytes(raw.as_bytes())
 }
 
 async fn send_usage_request(
@@ -281,13 +296,13 @@ fn extract_anthropic_error(body: &str) -> String {
     truncate(body.trim(), 160).to_string()
 }
 
-pub fn parse_claude_usage_json(
-    raw: &str,
+pub fn parse_claude_usage_bytes(
+    raw: &[u8],
     source: AuthSource,
     plan_name: Option<String>,
     account_label: Option<String>,
 ) -> Result<ProviderSnapshot, String> {
-    let data: ClaudeUsageResponse = serde_json::from_str(raw)
+    let data: ClaudeUsageResponse = serde_json::from_slice(raw)
         .map_err(|e| format!("Failed to parse Claude usage JSON: {e}"))?;
 
     let mut buckets = Vec::new();
@@ -402,6 +417,16 @@ pub fn parse_claude_usage_json(
         last_updated: Some(Utc::now()),
         last_error: None,
     })
+}
+
+#[cfg(test)]
+pub fn parse_claude_usage_json(
+    raw: &str,
+    source: AuthSource,
+    plan_name: Option<String>,
+    account_label: Option<String>,
+) -> Result<ProviderSnapshot, String> {
+    parse_claude_usage_bytes(raw.as_bytes(), source, plan_name, account_label)
 }
 
 fn error_snapshot(source: AuthSource, msg: String) -> ProviderSnapshot {

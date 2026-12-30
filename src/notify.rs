@@ -17,23 +17,30 @@ pub struct NotificationEvent {
 }
 
 /// Stateful transition tracker ensuring each low-quota warning or quota reset fires only once.
+/// Partitioned by `ProviderId` so steady-state lookups take `&str` with zero heap allocations.
 #[derive(Debug, Default)]
 pub struct AlertTracker {
-    levels: HashMap<String, BucketAlertLevel>,
+    levels: [HashMap<String, BucketAlertLevel>; 3],
     initialized: bool,
 }
 
 impl AlertTracker {
     /// Seed initial state from cached snapshots without firing stale startup notifications.
     pub fn seed_from_snapshots(&mut self, snapshots: &[ProviderSnapshot], threshold_pct: f64) {
+        let mut any = false;
         for snap in snapshots {
+            let map = &mut self.levels[snap.provider.index()];
             for bucket in &snap.buckets {
-                let key = format!("{}:{}", snap.provider.short_label(), bucket.label);
-                self.levels
-                    .insert(key, classify_level(bucket.remaining_percent, threshold_pct));
+                let level = classify_level(bucket.remaining_percent, threshold_pct);
+                if let Some(slot) = map.get_mut(bucket.label.as_str()) {
+                    *slot = level;
+                } else {
+                    map.insert(bucket.label.clone(), level);
+                }
+                any = true;
             }
         }
-        if !self.levels.is_empty() {
+        if any {
             self.initialized = true;
         }
     }
@@ -52,10 +59,15 @@ impl AlertTracker {
             if !matches!(snap.status, ProviderStatus::Connected) || snap.is_demo() {
                 continue;
             }
+            let map = &mut self.levels[snap.provider.index()];
             for bucket in &snap.buckets {
-                let key = format!("{}:{}", snap.provider.short_label(), bucket.label);
                 let current = classify_level(bucket.remaining_percent, threshold);
-                let prev = self.levels.insert(key, current);
+                let prev = if let Some(slot) = map.get_mut(bucket.label.as_str()) {
+                    Some(std::mem::replace(slot, current))
+                } else {
+                    map.insert(bucket.label.clone(), current);
+                    None
+                };
 
                 // Don't blast notifications on the very first fresh poll when no cache existed,
                 // unless a bucket is completely exhausted.

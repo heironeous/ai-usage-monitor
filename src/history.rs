@@ -1,7 +1,8 @@
-use crate::models::{ProviderId, ProviderSnapshot, UsageBucket, WindowKind};
+use crate::models::{ProviderId, ProviderSnapshot, StackStr, UsageBucket, WindowKind};
 use chrono::{DateTime, Datelike, Local, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 const MAX_SAMPLES_PER_BUCKET: usize = 60;
 const MIN_SAMPLE_SPACING_SECS: i64 = 45;
@@ -55,15 +56,18 @@ impl BurnForecast {
         }
     }
 
-    pub fn compact_badge_text(&self) -> String {
+    pub fn compact_badge_stack(&self) -> StackStr<24> {
+        let mut out = StackStr::<24>::new();
         match self {
             BurnForecast::DepletesBeforeReset { eta_secs, .. } => {
-                format!("Empty ~{}", format_duration_short(*eta_secs))
+                let _ = out.write_str("Empty ~");
+                write_duration_short(*eta_secs, &mut out);
             }
             BurnForecast::SafeUntilReset { rate_per_hour, .. } => {
-                format!("~{:.0}%/h", rate_per_hour)
+                let _ = write!(out, "~{:.0}%/h", rate_per_hour);
             }
         }
+        out
     }
 
     pub fn is_warning(&self) -> bool {
@@ -148,17 +152,17 @@ impl UsageHistory {
         recorded
     }
 
-    /// Return how many percentage points of a Weekly bucket have been burned since local midnight.
-    pub fn weekly_burn_today(
+    /// Return how many percentage points of a Weekly bucket have been burned since local midnight,
+    /// using a precomputed `today_ord` to avoid repeated OS timezone lookups in hot render loops.
+    pub fn weekly_burn_today_for_day(
         &self,
         provider: ProviderId,
         bucket: &UsageBucket,
-        now: DateTime<Utc>,
+        today_ord: i32,
     ) -> Option<f64> {
         if bucket.window != WindowKind::Weekly || bucket.window_inactive {
             return None;
         }
-        let today_ord = now.with_timezone(&Local).date_naive().num_days_from_ce();
         if let Some(anchor) = self
             .daily_anchors
             .get(&provider)
@@ -171,6 +175,18 @@ impl UsageHistory {
             }
         }
         None
+    }
+
+    /// Return how many percentage points of a Weekly bucket have been burned since local midnight.
+    #[cfg(test)]
+    pub fn weekly_burn_today(
+        &self,
+        provider: ProviderId,
+        bucket: &UsageBucket,
+        now: DateTime<Utc>,
+    ) -> Option<f64> {
+        let today_ord = now.with_timezone(&Local).date_naive().num_days_from_ce();
+        self.weekly_burn_today_for_day(provider, bucket, today_ord)
     }
 
     /// Zero-allocation lookup of recorded samples for a provider bucket.
@@ -258,18 +274,24 @@ impl UsageHistory {
     }
 }
 
-fn format_duration_short(secs: i64) -> String {
+fn write_duration_short<const N: usize>(secs: i64, out: &mut StackStr<N>) {
     let s = secs.max(60);
     let days = s / 86_400;
     let hours = (s % 86_400) / 3_600;
     let mins = (s % 3_600) / 60;
     if days > 0 {
-        format!("{days}d {hours}h")
+        let _ = write!(out, "{days}d {hours}h");
     } else if hours > 0 {
-        format!("{hours}h {mins:02}m")
+        let _ = write!(out, "{hours}h {mins:02}m");
     } else {
-        format!("{mins}m")
+        let _ = write!(out, "{mins}m");
     }
+}
+
+fn format_duration_short(secs: i64) -> String {
+    let mut out = StackStr::<16>::new();
+    write_duration_short(secs, &mut out);
+    out.as_str().to_string()
 }
 
 #[cfg(test)]

@@ -1,18 +1,23 @@
 use anyhow::{anyhow, Context, Result};
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use tokio::process::Command;
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(60);
+
 struct CachedBinary {
     custom_key: Option<String>,
     resolved: Option<PathBuf>,
+    checked_at: Instant,
 }
 
 /// Resolve the `agy` CLI binary path (custom override, PATH lookup, or common install paths).
-/// Caches the discovered path so repeated 60s polls avoid scanning every directory in `$PATH`.
+/// Caches both positive and negative lookups so repeated 20s/60s polls and UI frames never
+/// repeatedly scan every directory in `$PATH`.
 pub fn find_agy_binary(custom_path: Option<&str>) -> Option<PathBuf> {
     static CACHE: OnceLock<Mutex<Option<CachedBinary>>> = OnceLock::new();
     let key = custom_path
@@ -23,17 +28,21 @@ pub fn find_agy_binary(custom_path: Option<&str>) -> Option<PathBuf> {
     let mutex = CACHE.get_or_init(|| Mutex::new(None));
     if let Ok(guard) = mutex.lock()
         && let Some(entry) = guard.as_ref()
-            && entry.custom_key == key
-                && let Some(ref p) = entry.resolved
-                    && p.is_file() {
-                        return Some(p.clone());
-                    }
+        && entry.custom_key == key
+    {
+        match entry.resolved {
+            Some(ref p) if p.is_file() => return Some(p.clone()),
+            None if entry.checked_at.elapsed() < NEGATIVE_CACHE_TTL => return None,
+            _ => {}
+        }
+    }
 
     let resolved = resolve_agy_binary_uncached(key.as_deref());
     if let Ok(mut guard) = mutex.lock() {
         *guard = Some(CachedBinary {
             custom_key: key,
             resolved: resolved.clone(),
+            checked_at: Instant::now(),
         });
     }
     resolved

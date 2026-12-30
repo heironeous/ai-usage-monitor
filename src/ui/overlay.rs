@@ -1,7 +1,6 @@
 use crate::history::{UsageHistory, UsageSample, STEADY_DAILY_WEEKLY_BUDGET_PCT};
 use crate::models::{
-    read_dashboard_snapshot, ProviderId, ProviderSnapshot, ProviderStatus, StackStr, UsageBucket,
-    WindowKind,
+    DashboardState, ProviderId, ProviderSnapshot, ProviderStatus, StackStr, UsageBucket, WindowKind,
 };
 use crate::poller::PollerCommand;
 use crate::status::{IncidentLevel, ProviderHealth};
@@ -10,16 +9,19 @@ use crate::ui::icons;
 use crate::ui::{
     provider_accent_color, remaining_bar_color, theme_palette, ThemePalette, UsageMonitorApp,
 };
-use chrono::{DateTime, Local, Utc};
-use egui::{pos2, vec2, Color32, CornerRadius, Rect, Sense, Stroke};
+use chrono::{DateTime, Datelike, Local, Utc};
+use eframe::egui::{self, pos2, vec2, Color32, CornerRadius, Rect, Sense, Stroke};
 use std::fmt::Write as _;
 
-pub fn render(app: &mut UsageMonitorApp, _ctx: &egui::Context, ui: &mut egui::Ui) {
-    // O(1) Arc clone — zero deep cloning of provider buckets or usage history per frame.
-    let snapshot_state = read_dashboard_snapshot(&app.state);
-
+pub fn render(
+    app: &mut UsageMonitorApp,
+    snapshot_state: &DashboardState,
+    _ctx: &egui::Context,
+    ui: &mut egui::Ui,
+) {
     let now = Utc::now();
     let now_local = Local::now();
+    let today_ord = now_local.date_naive().num_days_from_ce();
     let palette = theme_palette(app.config.theme);
     let low_threshold = app.config.low_quota_threshold_percent as f64;
     let stale_after_secs = (app.config.refresh_interval_secs.saturating_mul(2)).max(150) as i64;
@@ -81,6 +83,7 @@ pub fn render(app: &mut UsageMonitorApp, _ctx: &egui::Context, ui: &mut egui::Ui
                             &snapshot_state.history,
                             now,
                             now_local,
+                            today_ord,
                             low_threshold,
                             palette,
                             &mut sign_in_requested,
@@ -95,6 +98,7 @@ pub fn render(app: &mut UsageMonitorApp, _ctx: &egui::Context, ui: &mut egui::Ui
                             &snapshot_state.history,
                             now,
                             now_local,
+                            today_ord,
                             low_threshold,
                             stale_after_secs,
                             show_sparklines,
@@ -154,17 +158,21 @@ pub fn render(app: &mut UsageMonitorApp, _ctx: &egui::Context, ui: &mut egui::Ui
                             .size(10.0)
                             .color(palette.text_muted),
                     );
+                    let mut hr_buf = StackStr::<20>::new();
+                    let _ = write!(hr_buf, "{} · {:.0}%", best_pid.short_label(), best_rem);
                     badge(
                         ui,
-                        &format!("{} · {:.0}%", best_pid.short_label(), best_rem),
+                        hr_buf.as_str(),
                         Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 36),
                         accent,
                     )
-                    .on_hover_text(format!(
-                        "Most sustainable headroom (reset- and outage-aware): {} ({:.0}% min remaining)",
-                        best_pid.display_name(),
-                        best_rem
-                    ));
+                    .on_hover_ui(|ui| {
+                        ui.label(format!(
+                            "Most sustainable headroom (reset- and outage-aware): {} ({:.0}% min remaining)",
+                            best_pid.display_name(),
+                            best_rem
+                        ));
+                    });
                 }
 
                 if let Some(refill) = &next_refill {
@@ -304,6 +312,7 @@ fn render_compact_card(
     history: &UsageHistory,
     now: DateTime<Utc>,
     now_local: DateTime<Local>,
+    today_ord: i32,
     low_threshold: f64,
     palette: ThemePalette,
     sign_in_requested: &mut Option<ProviderId>,
@@ -440,6 +449,7 @@ fn render_compact_card(
                     history,
                     now,
                     now_local,
+                    today_ord,
                     palette,
                 );
             }
@@ -449,6 +459,7 @@ fn render_compact_card(
     icons::paint_tinted_specular_sheen(ui.painter(), resp.response.rect, 9.0, accent, 32);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_compact_bucket_row(
     ui: &mut egui::Ui,
     provider: ProviderId,
@@ -456,6 +467,7 @@ fn render_compact_bucket_row(
     history: &UsageHistory,
     now: DateTime<Utc>,
     now_local: DateTime<Local>,
+    today_ord: i32,
     palette: ThemePalette,
 ) {
     let rem = bucket.remaining_percent;
@@ -493,7 +505,7 @@ fn render_compact_bucket_row(
     // Lazy tooltip: zero String allocations or forecast computation unless actually hovered.
     row_resp.response.on_hover_ui(|ui| {
         let forecast = history.forecast(provider, bucket, now);
-        let weekly_today = history.weekly_burn_today(provider, bucket, now);
+        let weekly_today = history.weekly_burn_today_for_day(provider, bucket, today_ord);
         ui.label(bucket_hover_tooltip(
             bucket,
             now,
@@ -513,6 +525,7 @@ fn render_expanded_card(
     history: &UsageHistory,
     now: DateTime<Utc>,
     now_local: DateTime<Local>,
+    today_ord: i32,
     low_threshold: f64,
     stale_after_secs: i64,
     show_sparklines: bool,
@@ -630,12 +643,7 @@ fn render_expanded_card(
                     return;
                 }
 
-                if icons::card_refresh_button(
-                    ui,
-                    &format!("Refresh {} only", snap.provider.display_name()),
-                )
-                .clicked()
-                {
+                if icons::card_refresh_button(ui, snap.provider.refresh_tooltip()).clicked() {
                     *refresh_provider_requested = Some(snap.provider);
                 }
 
@@ -748,7 +756,9 @@ fn render_expanded_card(
                         Color32::from_rgba_unmultiplied(245, 158, 11, 36),
                         Color32::from_rgb(252, 211, 77),
                     )
-                    .on_hover_text(format!("Slow provider response ({ms} ms)"));
+                    .on_hover_ui(|ui| {
+                        ui.label(format!("Slow provider response ({ms} ms)"));
+                    });
                 }
                 if is_stale {
                     badge(
@@ -821,6 +831,7 @@ fn render_expanded_card(
                             history,
                             now,
                             now_local,
+                            today_ord,
                             show_sparklines,
                             palette,
                         );
@@ -829,9 +840,11 @@ fn render_expanded_card(
 
                 if let Some(credits) = &snap.credits {
                     ui.add_space(6.0);
+                    let mut cred_lbl = StackStr::<36>::new();
+                    let _ = write!(cred_lbl, "{}:", credits.label);
                     ui.horizontal(|ui| {
                         ui.label(
-                            egui::RichText::new(format!("{}:", credits.label))
+                            egui::RichText::new(cred_lbl.as_str())
                                 .size(10.5)
                                 .color(palette.text_muted),
                         );
@@ -855,7 +868,9 @@ fn render_expanded_card(
                         };
                         let w = ui.available_width();
                         draw_usage_bar(ui, w, 5.0, used_pct.clamp(0.0, 100.0), None, overage_col)
-                            .on_hover_text(format!("{:.0}% of extra-usage budget spent", used_pct));
+                            .on_hover_ui(|ui| {
+                                ui.label(format!("{:.0}% of extra-usage budget spent", used_pct));
+                            });
                     }
                 }
 
@@ -863,6 +878,7 @@ fn render_expanded_card(
                     && rc.available_count > 0
                 {
                     ui.add_space(4.0);
+                    let summary = rc.summary_stack(now);
                     ui.horizontal(|ui| {
                         ui.label(
                             egui::RichText::new("Reset credits:")
@@ -870,7 +886,7 @@ fn render_expanded_card(
                                 .color(palette.text_muted),
                         );
                         ui.label(
-                            egui::RichText::new(rc.summary_text(now))
+                            egui::RichText::new(summary.as_str())
                                 .size(10.0)
                                 .strong()
                                 .color(Color32::from_rgb(125, 211, 252)),
@@ -909,6 +925,7 @@ fn render_expanded_bucket(
     history: &UsageHistory,
     now: DateTime<Utc>,
     now_local: DateTime<Local>,
+    today_ord: i32,
     show_sparklines: bool,
     palette: ThemePalette,
 ) {
@@ -974,7 +991,7 @@ fn render_expanded_bucket(
     let full_w = ui.available_width();
     let pace_mark = bucket.time_remaining_percent(now);
     let bar_resp = draw_usage_bar(ui, full_w, 8.0, rem, pace_mark, bar_col);
-    let weekly_today = history.weekly_burn_today(provider, bucket, now);
+    let weekly_today = history.weekly_burn_today_for_day(provider, bucket, today_ord);
     bar_resp.on_hover_ui(|ui| {
         let fc = forecast
             .clone()
@@ -990,16 +1007,9 @@ fn render_expanded_bucket(
     ui.add_space(2.5);
 
     ui.horizontal(|ui| {
-        let countdown = bucket.countdown_text(now);
-        let reset_text = match bucket.reset_local_text_at(now_local) {
-            Some(local_str) if !bucket.window_inactive => {
-                format!("Resets {countdown} · {local_str}")
-            }
-            Some(local_str) => local_str,
-            None => format!("Reset: {countdown}"),
-        };
+        let reset_buf = bucket.reset_line_stack(now, now_local);
         ui.label(
-            egui::RichText::new(reset_text)
+            egui::RichText::new(reset_buf.as_str())
                 .size(10.0)
                 .color(palette.text_muted),
         );
@@ -1020,10 +1030,12 @@ fn render_expanded_bucket(
                 };
                 let mut buf = StackStr::<16>::new();
                 let _ = write!(buf, "Today -{:.0}%", burned);
-                badge(ui, buf.as_str(), bg, fg).on_hover_text(format!(
-                    "Burned {:.1}% of weekly budget today (steady pace: {:.1}%/day)",
-                    burned, STEADY_DAILY_WEEKLY_BUDGET_PCT
-                ));
+                badge(ui, buf.as_str(), bg, fg).on_hover_ui(|ui| {
+                    ui.label(format!(
+                        "Burned {:.1}% of weekly budget today (steady pace: {:.1}%/day)",
+                        burned, STEADY_DAILY_WEEKLY_BUDGET_PCT
+                    ));
+                });
             } else if let Some(fc) = &forecast {
                 let (bg, fg) = if fc.is_warning() {
                     (
@@ -1036,7 +1048,10 @@ fn render_expanded_bucket(
                         Color32::from_rgb(125, 211, 252),
                     )
                 };
-                badge(ui, &fc.compact_badge_text(), bg, fg).on_hover_text(fc.short_text());
+                let badge_buf = fc.compact_badge_stack();
+                badge(ui, badge_buf.as_str(), bg, fg).on_hover_ui(|ui| {
+                    ui.label(fc.short_text());
+                });
             } else {
                 let mut used_buf = StackStr::<16>::new();
                 let _ = write!(used_buf, "{:.0}% used", bucket.used_percent);
@@ -1153,12 +1168,12 @@ fn draw_sparkline(
     let area_fill =
         Color32::from_rgba_unmultiplied(stroke_color.r(), stroke_color.g(), stroke_color.b(), 34);
 
-    // Single pre-allocated triangle strip mesh for the entire translucent area fill
+    // Single pre-allocated triangle strip mesh for the area fill + single batched polyline stroke
     let mut mesh = egui::Mesh::default();
     mesh.vertices.reserve(n * 2);
     mesh.indices.reserve((n - 1) * 6);
+    let mut line_pts = Vec::with_capacity(n);
 
-    let mut prev: Option<egui::Pos2> = None;
     for (i, s) in samples.iter().enumerate() {
         let x = rect.left() + step_x * (i as f32);
         let frac = (s.remaining_percent / 100.0).clamp(0.0, 1.0);
@@ -1182,15 +1197,14 @@ fn draw_sparkline(
                 .extend_from_slice(&[base, base + 2, base + 1, base + 1, base + 2, base + 3]);
         }
 
-        if let Some(p0) = prev {
-            painter.line_segment([p0, top_pt], stroke);
-        }
-        prev = Some(top_pt);
+        line_pts.push(top_pt);
     }
 
+    let last = line_pts.last().copied();
     painter.add(egui::Shape::mesh(mesh));
+    painter.add(egui::Shape::line(line_pts, stroke));
 
-    if let Some(last) = prev {
+    if let Some(last) = last {
         painter.circle_filled(
             last,
             3.2,
@@ -1387,11 +1401,12 @@ fn render_health_indicator(ui: &mut egui::Ui, health: &ProviderHealth, compact: 
 
 fn render_activity_pills(ui: &mut egui::Ui, tel: &ProviderTelemetry, compact: bool) {
     if tel.active_sessions > 0 {
+        let active = tel.active_sessions;
         let mut buf = StackStr::<16>::new();
         if compact {
-            let _ = write!(buf, "{} run", tel.active_sessions);
+            let _ = write!(buf, "{active} run");
         } else {
-            let _ = write!(buf, "{} active", tel.active_sessions);
+            let _ = write!(buf, "{active} active");
         }
         badge(
             ui,
@@ -1399,17 +1414,17 @@ fn render_activity_pills(ui: &mut egui::Ui, tel: &ProviderTelemetry, compact: bo
             Color32::from_rgba_unmultiplied(16, 185, 129, 44),
             Color32::from_rgb(110, 231, 183),
         )
-        .on_hover_text(format!(
-            "{} local CLI session(s) actively running",
-            tel.active_sessions
-        ));
+        .on_hover_ui(|ui| {
+            ui.label(format!("{active} local CLI session(s) actively running"));
+        });
     }
     if tel.waiting_sessions > 0 {
+        let waiting = tel.waiting_sessions;
         let mut buf = StackStr::<16>::new();
         if compact {
-            let _ = write!(buf, "{} wait", tel.waiting_sessions);
+            let _ = write!(buf, "{waiting} wait");
         } else {
-            let _ = write!(buf, "{} waiting", tel.waiting_sessions);
+            let _ = write!(buf, "{waiting} waiting");
         }
         badge(
             ui,
@@ -1417,10 +1432,11 @@ fn render_activity_pills(ui: &mut egui::Ui, tel: &ProviderTelemetry, compact: bo
             Color32::from_rgba_unmultiplied(245, 158, 11, 48),
             Color32::from_rgb(253, 224, 71),
         )
-        .on_hover_text(format!(
-            "{} local CLI session(s) awaiting your input or tool approval",
-            tel.waiting_sessions
-        ));
+        .on_hover_ui(|ui| {
+            ui.label(format!(
+                "{waiting} local CLI session(s) awaiting your input or tool approval"
+            ));
+        });
     }
 }
 
@@ -1447,15 +1463,20 @@ fn render_telemetry_strip(
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 if total > 0 {
+                    let tok = ProviderTelemetry::format_tokens_stack(total);
+                    let mut tok_buf = StackStr::<24>::new();
+                    let _ = write!(tok_buf, "{} tok", tok.as_str());
                     ui.label(
-                        egui::RichText::new(format!("{} tok", ProviderTelemetry::format_tokens(total)))
+                        egui::RichText::new(tok_buf.as_str())
                             .size(9.5)
                             .monospace()
                             .color(palette.text_primary),
                     );
                     if tel.today_api_equiv_usd >= 0.01 {
+                        let mut usd_buf = StackStr::<16>::new();
+                        let _ = write!(usd_buf, "~${:.2}", tel.today_api_equiv_usd);
                         ui.label(
-                            egui::RichText::new(format!("~${:.2}", tel.today_api_equiv_usd))
+                            egui::RichText::new(usd_buf.as_str())
                                 .size(9.5)
                                 .monospace()
                                 .color(Color32::from_rgb(125, 211, 252)),
@@ -1468,8 +1489,10 @@ fn render_telemetry_strip(
                     } else {
                         Color32::from_rgb(52, 211, 153)
                     };
+                    let mut cache_buf = StackStr::<16>::new();
+                    let _ = write!(cache_buf, "Cache {:.0}%", hit);
                     ui.label(
-                        egui::RichText::new(format!("Cache {:.0}%", hit))
+                        egui::RichText::new(cache_buf.as_str())
                             .size(9.5)
                             .monospace()
                             .strong()
@@ -1484,8 +1507,10 @@ fn render_telemetry_strip(
                     } else {
                         palette.text_muted
                     };
+                    let mut ctx_buf = StackStr::<16>::new();
+                    let _ = write!(ctx_buf, "Ctx {:.0}%", ctx_pct);
                     ui.label(
-                        egui::RichText::new(format!("Ctx {:.0}%", ctx_pct))
+                        egui::RichText::new(ctx_buf.as_str())
                             .size(9.5)
                             .monospace()
                             .strong()

@@ -1,13 +1,15 @@
 use crate::auth::{extract_openai_jwt_info, PkcePair};
 use crate::config::{self, OAuthTokenRecord};
 use crate::models::AuthSource;
+use crate::net::{self, MAX_API_BODY_BYTES};
 use anyhow::{anyhow, Context, Result};
 use reqwest::Client;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use url::Url;
@@ -62,21 +64,81 @@ fn cli_credential_paths() -> Vec<PathBuf> {
     paths
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct FileStamp {
+    exists: bool,
+    mtime_ns: u128,
+    len: u64,
+}
+
+fn file_stamp(path: &std::path::Path) -> FileStamp {
+    match fs::metadata(path) {
+        Ok(meta) if meta.is_file() => {
+            let mtime_ns = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            FileStamp {
+                exists: true,
+                mtime_ns,
+                len: meta.len(),
+            }
+        }
+        _ => FileStamp {
+            exists: false,
+            mtime_ns: 0,
+            len: 0,
+        },
+    }
+}
+
+struct CachedChatGptCreds {
+    stamps: Vec<FileStamp>,
+    creds: Vec<ChatGptCredentials>,
+}
+
 /// Discover all available ChatGPT credentials (app-saved Browser OAuth + local Codex CLI),
 /// trying non-expired / freshest credentials first.
+/// Uses file `(mtime, len)` stamps so unchanged credential files aren't re-read/re-parsed every poll.
 pub fn discover_all_credentials() -> Vec<ChatGptCredentials> {
+    static CACHE: OnceLock<Mutex<Option<CachedChatGptCreds>>> = OnceLock::new();
+    let stored_path = config::credentials_file_path();
+    let cli_paths = cli_credential_paths();
+
+    let mut stamps = Vec::with_capacity(1 + cli_paths.len());
+    stamps.push(file_stamp(&stored_path));
+    for p in &cli_paths {
+        stamps.push(file_stamp(p));
+    }
+
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock()
+        && let Some(hit) = guard.as_ref()
+        && hit.stamps == stamps
+    {
+        return hit.creds.clone();
+    }
+
     let mut candidates = Vec::new();
 
-    let stored = config::load_stored_credentials();
-    if let Some(record) = stored.chatgpt
-        && !record.access_token.trim().is_empty() {
+    if stamps[0].exists {
+        let stored = config::load_stored_credentials();
+        if let Some(record) = stored.chatgpt
+            && !record.access_token.trim().is_empty()
+        {
             candidates.push(ChatGptCredentials {
                 record,
                 source: AuthSource::BrowserOAuth,
             });
         }
+    }
 
-    for path in cli_credential_paths() {
+    for (idx, path) in cli_paths.into_iter().enumerate() {
+        if !stamps[idx + 1].exists {
+            continue;
+        }
         if let Ok(raw) = fs::read_to_string(&path)
             && let Ok(parsed) = serde_json::from_str::<CodexAuthFile>(&raw) {
                 let (access_token, refresh_token, id_token, explicit_account_id) =
@@ -138,6 +200,13 @@ pub fn discover_all_credentials() -> Vec<ChatGptCredentials> {
         })
     });
 
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some(CachedChatGptCreds {
+            stamps,
+            creds: candidates.clone(),
+        });
+    }
+
     candidates
 }
 
@@ -193,11 +262,17 @@ pub async fn run_browser_oauth(client: &Client) -> Result<OAuthTokenRecord> {
 
     let status = resp.status();
     if !status.is_success() {
-        let text = resp.text().await.unwrap_or_default();
+        let text = net::read_response_text(resp, MAX_API_BODY_BYTES)
+            .await
+            .unwrap_or_default();
         return Err(anyhow!("ChatGPT token exchange failed ({status}): {text}"));
     }
 
-    let token: OpenAiTokenResponse = resp.json().await.context("decode OpenAI token JSON")?;
+    let resp_bytes = net::read_response_bytes(resp, MAX_API_BODY_BYTES)
+        .await
+        .context("read OpenAI token response")?;
+    let token: OpenAiTokenResponse =
+        serde_json::from_slice(&resp_bytes).context("decode OpenAI token JSON")?;
     let jwt_source = token.id_token.as_deref().unwrap_or(&token.access_token);
     let (account_id, email) = extract_openai_jwt_info(jwt_source);
     let expires_at_ms = token
@@ -313,11 +388,17 @@ pub async fn refresh_access_token(
 
     let status = resp.status();
     if !status.is_success() {
-        let text = resp.text().await.unwrap_or_default();
+        let text = net::read_response_text(resp, MAX_API_BODY_BYTES)
+            .await
+            .unwrap_or_default();
         return Err(anyhow!("ChatGPT token refresh failed ({status}): {text}"));
     }
 
-    let token: OpenAiTokenResponse = resp.json().await.context("decode refreshed OpenAI token")?;
+    let resp_bytes = net::read_response_bytes(resp, MAX_API_BODY_BYTES)
+        .await
+        .context("read refreshed OpenAI token response")?;
+    let token: OpenAiTokenResponse =
+        serde_json::from_slice(&resp_bytes).context("decode refreshed OpenAI token")?;
     let jwt_source = token.id_token.as_deref().unwrap_or(&token.access_token);
     let (jwt_acct, jwt_email) = extract_openai_jwt_info(jwt_source);
     let expires_at_ms = token

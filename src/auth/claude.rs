@@ -1,11 +1,14 @@
 use crate::auth::PkcePair;
 use crate::config::{self, OAuthTokenRecord};
 use crate::models::AuthSource;
+use crate::net::{self, MAX_API_BODY_BYTES};
 use anyhow::{anyhow, Context, Result};
 use reqwest::Client;
 use serde::Deserialize;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+use std::time::UNIX_EPOCH;
 use url::Url;
 
 pub const CLAUDE_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
@@ -130,23 +133,83 @@ fn cli_credential_paths() -> Vec<PathBuf> {
     paths
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct FileStamp {
+    exists: bool,
+    mtime_ns: u128,
+    len: u64,
+}
+
+fn file_stamp(path: &std::path::Path) -> FileStamp {
+    match fs::metadata(path) {
+        Ok(meta) if meta.is_file() => {
+            let mtime_ns = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            FileStamp {
+                exists: true,
+                mtime_ns,
+                len: meta.len(),
+            }
+        }
+        _ => FileStamp {
+            exists: false,
+            mtime_ns: 0,
+            len: 0,
+        },
+    }
+}
+
+struct CachedClaudeCreds {
+    stamps: Vec<FileStamp>,
+    creds: Vec<ClaudeCredentials>,
+}
+
 /// Discover all available Claude credentials (app-saved Browser OAuth + local Claude Code CLI),
 /// ordered so the freshest non-expired token is always tried first.
+/// Uses file `(mtime, len)` stamps so unchanged credential files aren't re-read/re-parsed every poll.
 pub fn discover_all_credentials() -> Vec<ClaudeCredentials> {
+    static CACHE: OnceLock<Mutex<Option<CachedClaudeCreds>>> = OnceLock::new();
+    let stored_path = config::credentials_file_path();
+    let cli_paths = cli_credential_paths();
+
+    let mut stamps = Vec::with_capacity(1 + cli_paths.len());
+    stamps.push(file_stamp(&stored_path));
+    for p in &cli_paths {
+        stamps.push(file_stamp(p));
+    }
+
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock()
+        && let Some(hit) = guard.as_ref()
+        && hit.stamps == stamps
+    {
+        return hit.creds.clone();
+    }
+
     let mut candidates = Vec::new();
 
     // 1. App-stored OAuth token (from browser login, manual token, or previous refresh)
-    let stored = config::load_stored_credentials();
-    if let Some(record) = stored.claude
-        && !record.access_token.trim().is_empty() {
+    if stamps[0].exists {
+        let stored = config::load_stored_credentials();
+        if let Some(record) = stored.claude
+            && !record.access_token.trim().is_empty()
+        {
             candidates.push(ClaudeCredentials {
                 record,
                 source: AuthSource::BrowserOAuth,
             });
         }
+    }
 
     // 2. Local Claude Code CLI credentials
-    for path in cli_credential_paths() {
+    for (idx, path) in cli_paths.into_iter().enumerate() {
+        if !stamps[idx + 1].exists {
+            continue;
+        }
         if let Ok(raw) = fs::read_to_string(&path)
             && let Ok(parsed) = serde_json::from_str::<ClaudeCliFile>(&raw) {
                 let record = if let Some(oauth) = parsed.claude_ai_oauth {
@@ -227,6 +290,13 @@ pub fn discover_all_credentials() -> Vec<ClaudeCredentials> {
             })
     });
 
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some(CachedClaudeCreds {
+            stamps,
+            creds: candidates.clone(),
+        });
+    }
+
     candidates
 }
 
@@ -284,21 +354,28 @@ pub async fn complete_browser_oauth(
         "code_verifier": pending.pkce.verifier,
     });
 
+    let body_bytes = serde_json::to_vec(&body).context("encode Claude token exchange payload")?;
     let resp = client
         .post(CLAUDE_TOKEN_URL)
         .header("Content-Type", "application/json")
-        .json(&body)
+        .body(body_bytes)
         .send()
         .await
         .context("POST Claude OAuth token exchange")?;
 
     let status = resp.status();
     if !status.is_success() {
-        let text = resp.text().await.unwrap_or_default();
+        let text = net::read_response_text(resp, MAX_API_BODY_BYTES)
+            .await
+            .unwrap_or_default();
         return Err(anyhow!("Claude token exchange failed ({status}): {text}"));
     }
 
-    let token: TokenResponse = resp.json().await.context("decode Claude token JSON")?;
+    let resp_bytes = net::read_response_bytes(resp, MAX_API_BODY_BYTES)
+        .await
+        .context("read Claude token response")?;
+    let token: TokenResponse =
+        serde_json::from_slice(&resp_bytes).context("decode Claude token JSON")?;
     let expires_at_ms = token
         .expires_in
         .map(|secs| chrono::Utc::now().timestamp_millis() + secs * 1000);
@@ -334,21 +411,28 @@ pub async fn refresh_access_token(
         "client_id": CLAUDE_CLIENT_ID,
     });
 
+    let body_bytes = serde_json::to_vec(&body).context("encode Claude token refresh payload")?;
     let resp = client
         .post(CLAUDE_TOKEN_URL)
         .header("Content-Type", "application/json")
-        .json(&body)
+        .body(body_bytes)
         .send()
         .await
         .context("POST Claude OAuth token refresh")?;
 
     let status = resp.status();
     if !status.is_success() {
-        let text = resp.text().await.unwrap_or_default();
+        let text = net::read_response_text(resp, MAX_API_BODY_BYTES)
+            .await
+            .unwrap_or_default();
         return Err(anyhow!("Claude token refresh failed ({status}): {text}"));
     }
 
-    let token: TokenResponse = resp.json().await.context("decode refreshed Claude token")?;
+    let resp_bytes = net::read_response_bytes(resp, MAX_API_BODY_BYTES)
+        .await
+        .context("read refreshed Claude token response")?;
+    let token: TokenResponse =
+        serde_json::from_slice(&resp_bytes).context("decode refreshed Claude token")?;
     let expires_at_ms = token
         .expires_in
         .map(|secs| chrono::Utc::now().timestamp_millis() + secs * 1000);

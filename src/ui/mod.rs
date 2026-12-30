@@ -5,10 +5,13 @@ pub mod settings;
 
 use crate::auth::claude::ClaudePendingAuth;
 use crate::config::{self, AppConfig, OverlayTheme};
-use crate::models::{read_dashboard_snapshot, ProviderId, SharedDashboardState};
+use crate::models::{read_dashboard_snapshot, DashboardState, ProviderId, SharedDashboardState, StackStr};
 use crate::poller::{AuthFeedback, PollerCommand, SharedRepaintHandle};
 use crate::tray::{TrayAction, TrayCheckState, TrayController};
-use egui::{Color32, CornerRadius, CursorIcon, ResizeDirection, Stroke, ViewportCommand, WindowLevel};
+use eframe::egui::{
+    self, Color32, CornerRadius, CursorIcon, ResizeDirection, Stroke, ViewportCommand, WindowLevel,
+};
+use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
@@ -150,7 +153,7 @@ impl UsageMonitorApp {
             }
         }
         #[cfg(target_os = "linux")]
-        tracing::info!(
+        log::info!(
             "Linux window backend: {}",
             if is_wayland { "Wayland" } else { "X11/XWayland" }
         );
@@ -203,7 +206,7 @@ impl UsageMonitorApp {
         let mut cfg = self.config.clone();
         cfg.compact_mode |= self.restore_compact;
         if let Err(err) = config::save_config(&cfg) {
-            tracing::warn!("Could not save settings: {err:#}");
+            log::warn!("Could not save settings: {err:#}");
         }
     }
 
@@ -283,6 +286,10 @@ impl UsageMonitorApp {
 
     pub fn required_compact_height(&self) -> f32 {
         let state = read_dashboard_snapshot(&self.state);
+        Self::required_compact_height_for(&state)
+    }
+
+    pub fn required_compact_height_for(state: &DashboardState) -> f32 {
         let mut h = 24.0 /* outer margin + 3px shell inset */ + 33.0 /* title bar + hairline */ + 28.0 /* footer + progress hairline */ + 16.0;
         let mut count = 0usize;
         for p in &state.providers {
@@ -660,11 +667,14 @@ impl eframe::App for UsageMonitorApp {
         let check_state = self.current_tray_check_state();
         self.tray.sync_check_states(check_state);
 
-        // When hidden in the system tray, skip UI layout/rendering and schedule ZERO periodic
-        // repaints so idle CPU & GPU usage stays near 0%. Tray callbacks wake the OS window directly.
-        if !self.is_visible {
+        // When hidden in the system tray or minimized, skip UI layout/rendering and schedule ZERO
+        // periodic repaints so idle CPU & GPU usage stays near 0%. Tray/OS events wake directly.
+        if !self.is_visible || ctx.input(|i| i.viewport().minimized == Some(true)) {
             return;
         }
+
+        // Single O(1) snapshot acquisition shared across header, body, auto-fit, and repaint timer.
+        let snapshot = read_dashboard_snapshot(&self.state);
 
         // Keyboard shortcuts when focused: F5 / Ctrl+R refreshes; Ctrl+C copies summary; Esc goes back.
         let (force_refresh_key, copy_summary_key) = ctx.input(|i| {
@@ -770,7 +780,7 @@ impl eframe::App for UsageMonitorApp {
                     ui.set_max_size(content_rect.size());
 
                     // Header / Drag bar
-                    self.render_title_bar(ctx, ui);
+                    self.render_title_bar(ctx, ui, snapshot.is_refreshing);
 
                     // Crisp hairline separator below header
                     let sep_y = ui.cursor().top() + 3.0;
@@ -820,8 +830,8 @@ impl eframe::App for UsageMonitorApp {
                     }
 
                     match self.active_view {
-                        ActiveView::Overlay => overlay::render(self, ctx, ui),
-                        ActiveView::Settings => settings::render(self, ctx, ui),
+                        ActiveView::Overlay => overlay::render(self, &snapshot, ctx, ui),
+                        ActiveView::Settings => settings::render(self, &snapshot, ctx, ui),
                         ActiveView::Auth(provider) => auth_modal::render(self, ctx, ui, provider),
                     }
                 });
@@ -832,7 +842,7 @@ impl eframe::App for UsageMonitorApp {
             && self.config.compact_auto_fit
             && self.active_view == ActiveView::Overlay
         {
-            let needed_h = self.required_compact_height();
+            let needed_h = Self::required_compact_height_for(&snapshot);
             if (needed_h - self.last_auto_fit_height).abs() > 3.0 {
                 self.last_auto_fit_height = needed_h;
                 let w = self.config.compact_size[0].clamp(250.0, 560.0);
@@ -848,7 +858,7 @@ impl eframe::App for UsageMonitorApp {
         self.tray.sync_check_states(end_check);
 
         // Optional automated framebuffer capture (`--screenshot <raw_rgba_path>`)
-        if let Some(target_path) = self.screenshot_path.clone() {
+        if let Some(target_path) = self.screenshot_path.as_ref() {
             let captured = ctx.input(|i| {
                 i.events.iter().find_map(|ev| match ev {
                     egui::Event::Screenshot { image, .. } => Some(Arc::clone(image)),
@@ -862,7 +872,7 @@ impl eframe::App for UsageMonitorApp {
                 for px in &img.pixels {
                     bytes.extend_from_slice(&px.to_array());
                 }
-                let _ = std::fs::write(&target_path, bytes);
+                let _ = std::fs::write(target_path, bytes);
                 self.allow_exit = true;
                 ctx.send_viewport_cmd(ViewportCommand::Close);
                 return;
@@ -877,35 +887,43 @@ impl eframe::App for UsageMonitorApp {
         }
 
         // Adaptive repaint cadence when visible:
-        // - 1s while toast/refresh/pending config save or sub-minute timers are active
-        // - 5s otherwise to cut idle GPU wakeups while keeping countdowns accurate.
-        let snapshot = read_dashboard_snapshot(&self.state);
-        let now = chrono::Utc::now();
-        let next_due_soon = snapshot
+        // - 20fps (50ms) only while refresh spinner animates (~0.3–1s)
+        // - Exact wakeup for short transient timers (reapply, opacity pill, config debounce, toast)
+        // - 1s when hovered, within 10s of refresh, or showing a live seconds backoff countdown
+        // - 5s–15s when passively sitting unhovered (cuts idle GPU frames by 80–93%)
+        // - 30s in Settings/Auth where no countdown is shown.
+        let now_utc = chrono::Utc::now();
+        let now_inst = Instant::now();
+        let has_expanded_backoff = !self.config.compact_mode
+            && snapshot.providers.iter().any(|p| {
+                p.backoff_until
+                    .is_some_and(|u| u.signed_duration_since(now_utc).num_seconds() > 0)
+            });
+        let next_refresh_secs = snapshot
             .next_refresh_at
-            .map(|t| t.signed_duration_since(now).num_seconds() <= 65)
-            .unwrap_or(true);
-        let updated_recent = snapshot
-            .last_refresh
-            .map(|t| now.signed_duration_since(t).num_seconds() < 60)
-            .unwrap_or(true);
+            .map(|t| t.signed_duration_since(now_utc).num_seconds());
 
-        let repaint_delay = if snapshot.is_refreshing {
-            // Smooth 30fps refresh spinner animation only while actively polling (~0.5s)
-            Duration::from_millis(33)
-        } else if self.reapply_viewport_at.is_some() {
-            Duration::from_millis(60)
-        } else if self.opacity_hud_until.is_some() {
-            Duration::from_millis(250)
-        } else if self.toast.is_some()
-            || self.config_dirty_since.is_some()
-            || next_due_soon
-            || updated_recent
-        {
-            Duration::from_secs(1)
-        } else {
-            Duration::from_secs(5)
-        };
+        let repaint_delay = compute_repaint_delay(RepaintSignals {
+            is_refreshing: snapshot.is_refreshing,
+            reapply_in: self
+                .reapply_viewport_at
+                .map(|due| due.saturating_duration_since(now_inst)),
+            opacity_hud_in: self
+                .opacity_hud_until
+                .map(|until| until.saturating_duration_since(now_inst)),
+            config_flush_in: self.config_dirty_since.map(|since| {
+                Duration::from_millis(600).saturating_sub(since.elapsed())
+            }),
+            toast_remaining: self
+                .toast
+                .as_ref()
+                .map(|(created, _, _)| Duration::from_secs(5).saturating_sub(created.elapsed())),
+            in_overlay: self.active_view == ActiveView::Overlay,
+            click_through_active,
+            pointer_inside,
+            has_expanded_backoff,
+            next_refresh_secs,
+        });
         ctx.request_repaint_after(repaint_delay);
     }
 }
@@ -990,7 +1008,7 @@ impl UsageMonitorApp {
             }
         }
     }
-    fn render_title_bar(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+    fn render_title_bar(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, is_refreshing: bool) {
         let header_height = 24.0;
         let (rect, drag_resp) = ui.allocate_exact_size(
             egui::vec2(ui.available_width(), header_height),
@@ -1169,7 +1187,6 @@ impl UsageMonitorApp {
             ctx.send_viewport_cmd(ViewportCommand::Close);
         }
 
-        let is_refreshing = read_dashboard_snapshot(&self.state).is_refreshing;
         let palette = theme_palette(self.config.theme);
 
         ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
@@ -1234,6 +1251,8 @@ impl UsageMonitorApp {
                         });
                 } else if self.opacity_hud_until.is_some() {
                     let pct = (self.config.overlay_opacity * 100.0).round() as u32;
+                    let mut op_buf = StackStr::<16>::new();
+                    let _ = write!(op_buf, "Opacity {pct}%");
                     egui::Frame::NONE
                         .fill(Color32::from_rgba_unmultiplied(56, 189, 248, 38))
                         .stroke(Stroke::new(
@@ -1244,7 +1263,7 @@ impl UsageMonitorApp {
                         .inner_margin(egui::Margin::symmetric(5, 1))
                         .show(ui, |ui| {
                             ui.label(
-                                egui::RichText::new(format!("Opacity {pct}%"))
+                                egui::RichText::new(op_buf.as_str())
                                     .size(9.0)
                                     .monospace()
                                     .strong()
@@ -1366,7 +1385,59 @@ pub fn remaining_bar_color(remaining_percent: f64) -> Color32 {
     }
 }
 
+#[derive(Clone, Copy)]
+struct RepaintSignals {
+    is_refreshing: bool,
+    reapply_in: Option<Duration>,
+    opacity_hud_in: Option<Duration>,
+    config_flush_in: Option<Duration>,
+    toast_remaining: Option<Duration>,
+    in_overlay: bool,
+    click_through_active: bool,
+    pointer_inside: bool,
+    has_expanded_backoff: bool,
+    next_refresh_secs: Option<i64>,
+}
+
+fn compute_repaint_delay(s: RepaintSignals) -> Duration {
+    if s.is_refreshing {
+        return Duration::from_millis(50);
+    }
+
+    let mut delay = if !s.in_overlay {
+        Duration::from_secs(30)
+    } else if s.click_through_active {
+        Duration::from_secs(15)
+    } else if s.pointer_inside
+        || s.has_expanded_backoff
+        || s.next_refresh_secs.is_none_or(|rem| rem <= 10)
+    {
+        Duration::from_secs(1)
+    } else if s.next_refresh_secs.is_some_and(|rem| rem > 65) {
+        Duration::from_secs(15)
+    } else {
+        Duration::from_secs(5)
+    };
+
+    if let Some(d) = s.reapply_in {
+        delay = delay.min(d.max(Duration::from_millis(16)));
+    }
+    if let Some(d) = s.opacity_hud_in {
+        delay = delay.min(d.max(Duration::from_millis(50)));
+    }
+    if let Some(d) = s.config_flush_in {
+        delay = delay.min(d.max(Duration::from_millis(50)));
+    }
+    if let Some(d) = s.toast_remaining {
+        delay = delay.min(d.max(Duration::from_millis(100)));
+    }
+    delay
+}
+
 fn apply_dark_theme(ctx: &egui::Context) {
+    ctx.options_mut(|opts| {
+        opts.theme_preference = egui::ThemePreference::Dark;
+    });
     let mut visuals = egui::Visuals::dark();
     visuals.window_fill = Color32::TRANSPARENT;
     visuals.panel_fill = Color32::TRANSPARENT;
@@ -1388,4 +1459,56 @@ fn apply_dark_theme(ctx: &egui::Context) {
     visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(56, 189, 248, 85);
     visuals.selection.stroke = Stroke::new(1.0_f32, Color32::from_rgb(125, 211, 252));
     ctx.set_visuals(visuals);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adaptive_repaint_backs_off_when_passive_and_accelerates_when_active() {
+        let base = RepaintSignals {
+            is_refreshing: false,
+            reapply_in: None,
+            opacity_hud_in: None,
+            config_flush_in: None,
+            toast_remaining: None,
+            in_overlay: true,
+            click_through_active: false,
+            pointer_inside: false,
+            has_expanded_backoff: false,
+            next_refresh_secs: Some(45),
+        };
+        assert_eq!(compute_repaint_delay(base), Duration::from_secs(5));
+
+        let long_wait = RepaintSignals {
+            next_refresh_secs: Some(120),
+            ..base
+        };
+        assert_eq!(compute_repaint_delay(long_wait), Duration::from_secs(15));
+
+        let hovered = RepaintSignals {
+            pointer_inside: true,
+            ..base
+        };
+        assert_eq!(compute_repaint_delay(hovered), Duration::from_secs(1));
+
+        let click_through = RepaintSignals {
+            click_through_active: true,
+            ..base
+        };
+        assert_eq!(compute_repaint_delay(click_through), Duration::from_secs(15));
+
+        let settings = RepaintSignals {
+            in_overlay: false,
+            ..base
+        };
+        assert_eq!(compute_repaint_delay(settings), Duration::from_secs(30));
+
+        let refreshing = RepaintSignals {
+            is_refreshing: true,
+            ..base
+        };
+        assert_eq!(compute_repaint_delay(refreshing), Duration::from_millis(50));
+    }
 }

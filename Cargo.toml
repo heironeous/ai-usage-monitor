@@ -11,41 +11,42 @@ license = "MIT"
 description = "Cross-platform transparent overlay and system tray dashboard for Antigravity, Claude, and ChatGPT subscription usage limits"
 
 [dependencies]
-# Native GUI & transparent always-on-top window (disable heavy accesskit/persistence/web defaults)
-eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
-egui = { version = "0.31", default-features = false, features = ["default_fonts"] }
-raw-window-handle = "0.6"
+# Native GUI & transparent always-on-top window (eframe re-exports egui; disable accesskit/persistence/web defaults)
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
+raw-window-handle = { version = "0.6", default-features = false, features = ["std"] }
 
-# Lightweight single-threaded async runtime & HTTP client
-tokio = { version = "1", features = ["rt", "sync", "time", "net", "io-util", "process", "macros"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+# Lightweight single-threaded async runtime & HTTPS client (uses already-bundled flate2/zlib-rs for gzip)
+tokio = { version = "1", default-features = false, features = ["rt", "sync", "time", "net", "io-util", "process", "macros"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
 # Serialization & config
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-toml = "0.8"
+serde = { version = "1", default-features = false, features = ["std", "derive"] }
+serde_json = { version = "1", default-features = false, features = ["std"] }
+toml = { version = "0.8", default-features = false, features = ["parse", "display"] }
 directories = "6"
 
 # Time & countdown formatting
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 
 # OAuth PKCE & URL utilities
-sha2 = "0.10"
-base64 = "0.22"
+sha2 = { version = "0.10", default-features = false }
+base64 = { version = "0.22", default-features = false, features = ["alloc"] }
 getrandom = "0.4"
-url = "2"
+url = { version = "2", default-features = false }
 open = "5"
 
-# Error handling & logging
-anyhow = "1"
-tracing = { version = "0.1", default-features = false, features = ["std"] }
-tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
+# Error handling & lightweight logging (reuses log crate already pulled by eframe/reqwest)
+anyhow = { version = "1", default-features = false, features = ["std"] }
+log = { version = "0.4", default-features = false, features = ["std"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 # Windows system tray
 tray-icon = { version = "0.20", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+# Enable Linux X11 + Wayland backends on eframe only on Linux targets
+eframe = { version = "0.31", default-features = false, features = ["x11", "wayland"] }
 # Pure-Rust D-Bus StatusNotifierItem system tray (no GTK / libappindicator C deps)
 ksni = { version = "0.3", default-features = false, features = ["tokio"] }
 # Prefer X11/XWayland backend when available so Always-on-Top, positioning, and hide/show work on GNOME/Wayland

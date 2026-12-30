@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 /// Visual color theme preset for the transparent HUD overlay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -176,17 +176,23 @@ impl OAuthTokenRecord {
 }
 
 pub fn app_config_dir() -> PathBuf {
-    if let Some(proj) = ProjectDirs::from("dev", "ai-usage-monitor", "ai-usage-monitor") {
-        proj.config_dir().to_path_buf()
-    } else if let Some(home) = home_dir() {
-        home.join(".ai-usage-monitor")
-    } else {
-        PathBuf::from(".")
-    }
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        if let Some(proj) = ProjectDirs::from("dev", "ai-usage-monitor", "ai-usage-monitor") {
+            proj.config_dir().to_path_buf()
+        } else if let Some(home) = home_dir() {
+            home.join(".ai-usage-monitor")
+        } else {
+            PathBuf::from(".")
+        }
+    })
+    .clone()
 }
 
 pub fn home_dir() -> Option<PathBuf> {
-    directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf())
+    static HOME: OnceLock<Option<PathBuf>> = OnceLock::new();
+    HOME.get_or_init(|| directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf()))
+        .clone()
 }
 
 pub fn config_file_path() -> PathBuf {
@@ -250,7 +256,7 @@ fn load_or_default<T: Default, E: std::fmt::Display>(
         let mut backup = path.as_os_str().to_owned();
         backup.push(".invalid");
         let _ = fs::copy(path, &backup);
-        tracing::warn!("Ignoring invalid {}: {err}", path.display());
+        log::warn!("Ignoring invalid {}: {err}", path.display());
         T::default()
     })
 }

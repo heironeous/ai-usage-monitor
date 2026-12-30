@@ -2,6 +2,7 @@ use crate::auth::antigravity::{agy_command, find_agy_binary};
 use crate::models::{
     AuthSource, ProviderId, ProviderSnapshot, ProviderStatus, UsageBucket, WindowKind,
 };
+use crate::net::contains_ascii_icase;
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use std::time::Duration;
@@ -218,22 +219,20 @@ fn is_third_party_partner_group(group: &AgyGroup) -> bool {
         group.description.as_deref(),
     ];
     fields.into_iter().flatten().any(|text| {
-        let lower = text.to_lowercase();
-        lower.contains("third-party")
-            || lower.contains("third_party")
-            || lower.contains("3rd-party")
-            || lower.contains("partner")
-            || lower.contains("claude")
-            || lower.contains("gpt")
+        contains_ascii_icase(text, "third-party")
+            || contains_ascii_icase(text, "third_party")
+            || contains_ascii_icase(text, "3rd-party")
+            || contains_ascii_icase(text, "partner")
+            || contains_ascii_icase(text, "claude")
+            || contains_ascii_icase(text, "gpt")
     })
 }
 
 fn short_group_name(id: Option<&str>, desc: Option<&str>) -> String {
-    if let Some(id_val) = id {
-        let lower = id_val.to_lowercase();
-        if lower.contains("gemini") {
-            return "Gemini".to_string();
-        }
+    if let Some(id_val) = id
+        && contains_ascii_icase(id_val, "gemini")
+    {
+        return "Gemini".to_string();
     }
     if let Some(d) = desc {
         if let Some((prefix, _)) = d.split_once('(') {
@@ -245,17 +244,22 @@ fn short_group_name(id: Option<&str>, desc: Option<&str>) -> String {
 }
 
 fn parse_window_kind(id: &str) -> WindowKind {
-    let lower = id.to_lowercase();
     // Check longer windows first so a version number ("gemini-2.5-weekly") isn't read as "5-hour".
-    if lower.contains("week") || lower.contains("7d") || lower.contains("seven") {
+    if contains_ascii_icase(id, "week")
+        || contains_ascii_icase(id, "7d")
+        || contains_ascii_icase(id, "seven")
+    {
         WindowKind::Weekly
-    } else if lower.contains("month") || lower.contains("30d") {
+    } else if contains_ascii_icase(id, "month") || contains_ascii_icase(id, "30d") {
         WindowKind::Monthly
-    } else if lower.contains("day") || lower.contains("daily") || lower.contains("24h") {
+    } else if contains_ascii_icase(id, "day")
+        || contains_ascii_icase(id, "daily")
+        || contains_ascii_icase(id, "24h")
+    {
         WindowKind::Daily
-    } else if lower.contains('5') || lower.contains("five") {
+    } else if id.contains('5') || contains_ascii_icase(id, "five") {
         WindowKind::FiveHour
-    } else if lower.contains("hour") || lower == "1h" {
+    } else if contains_ascii_icase(id, "hour") || id.eq_ignore_ascii_case("1h") {
         WindowKind::Hourly
     } else {
         WindowKind::Custom(id.to_string())

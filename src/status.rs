@@ -1,6 +1,11 @@
+use crate::net::{self, contains_ascii_icase, MAX_STATUS_BODY_BYTES};
 use chrono::{DateTime, Utc};
-use reqwest::Client;
+use reqwest::header::{ETAG, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED};
+use reqwest::{Client, StatusCode};
+use serde::de::{self, Deserializer, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 const ANTHROPIC_STATUS_URL: &str = "https://status.anthropic.com/api/v2/status.json";
@@ -51,6 +56,18 @@ pub struct ProviderHealth {
     pub checked_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Default)]
+struct CachedStatusEndpoint {
+    etag: Option<String>,
+    last_modified: Option<String>,
+    health: Option<ProviderHealth>,
+}
+
+fn status_http_cache() -> &'static Mutex<[CachedStatusEndpoint; 3]> {
+    static CACHE: OnceLock<Mutex<[CachedStatusEndpoint; 3]>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(std::array::from_fn(|_| CachedStatusEndpoint::default())))
+}
+
 #[derive(Debug, Deserialize)]
 struct StatuspageV2Root {
     page: Option<StatuspageV2Page>,
@@ -84,13 +101,33 @@ struct GcpAffectedProduct {
     title: Option<String>,
 }
 
-/// Fetch live status feeds for all 3 providers concurrently with a tight timeout.
-pub async fn fetch_all(client: &Client) -> [Option<ProviderHealth>; 3] {
+/// Fetch live status feeds concurrently for enabled providers only, using HTTP conditional
+/// requests (`ETag` / `If-Modified-Since`) and gzip compression to avoid re-downloading
+/// unchanged multi-megabyte status feeds (notably GCP `incidents.json`).
+pub async fn fetch_all(client: &Client, enabled: [bool; 3]) -> [Option<ProviderHealth>; 3] {
     let now = Utc::now();
     let (agy, claude, chatgpt) = tokio::join!(
-        fetch_gcp_ai_status(client, now),
-        fetch_statuspage_v2(client, ANTHROPIC_STATUS_URL, ANTHROPIC_PAGE_URL, now),
-        fetch_statuspage_v2(client, OPENAI_STATUS_URL, OPENAI_PAGE_URL, now),
+        async {
+            if enabled[0] {
+                fetch_gcp_ai_status(client, now).await
+            } else {
+                None
+            }
+        },
+        async {
+            if enabled[1] {
+                fetch_statuspage_v2(client, 1, ANTHROPIC_STATUS_URL, ANTHROPIC_PAGE_URL, now).await
+            } else {
+                None
+            }
+        },
+        async {
+            if enabled[2] {
+                fetch_statuspage_v2(client, 2, OPENAI_STATUS_URL, OPENAI_PAGE_URL, now).await
+            } else {
+                None
+            }
+        },
     );
     [agy, claude, chatgpt]
 }
@@ -119,67 +156,132 @@ pub fn demo_health(now: DateTime<Utc>) -> [Option<ProviderHealth>; 3] {
     ]
 }
 
+async fn fetch_conditional(
+    client: &Client,
+    slot: usize,
+    api_url: &str,
+    now: DateTime<Utc>,
+    parse: impl FnOnce(&[u8]) -> Option<ProviderHealth>,
+) -> Option<ProviderHealth> {
+    let (prev_etag, prev_lm, prev_health) = {
+        let guard = status_http_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let entry = &guard[slot];
+        (
+            entry.etag.clone(),
+            entry.last_modified.clone(),
+            entry.health.clone(),
+        )
+    };
+
+    let mut req = client
+        .get(api_url)
+        .timeout(Duration::from_secs(10))
+        .header("Accept", "application/json")
+        .header("User-Agent", "ai-usage-monitor/0.1");
+
+    if prev_health.is_some() {
+        if let Some(ref etag) = prev_etag {
+            req = req.header(IF_NONE_MATCH, etag);
+        }
+        if let Some(ref lm) = prev_lm {
+            req = req.header(IF_MODIFIED_SINCE, lm);
+        }
+    }
+
+    let resp = req.send().await.ok()?;
+
+    if resp.status() == StatusCode::NOT_MODIFIED
+        && let Some(mut cached) = prev_health
+    {
+        cached.checked_at = now;
+        if let Ok(mut guard) = status_http_cache().lock() {
+            guard[slot].health = Some(cached.clone());
+        }
+        return Some(cached);
+    }
+
+    if !resp.status().is_success() {
+        return None;
+    }
+
+    let next_etag = resp
+        .headers()
+        .get(ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(ToString::to_string);
+    let next_lm = resp
+        .headers()
+        .get(LAST_MODIFIED)
+        .and_then(|v| v.to_str().ok())
+        .map(ToString::to_string);
+
+    let bytes = net::read_response_bytes(resp, MAX_STATUS_BODY_BYTES)
+        .await
+        .ok()?;
+    let health = parse(&bytes)?;
+
+    if let Ok(mut guard) = status_http_cache().lock() {
+        guard[slot] = CachedStatusEndpoint {
+            etag: next_etag.or(prev_etag),
+            last_modified: next_lm.or(prev_lm),
+            health: Some(health.clone()),
+        };
+    }
+
+    Some(health)
+}
+
 async fn fetch_statuspage_v2(
     client: &Client,
+    slot: usize,
     api_url: &str,
     default_page_url: &str,
     now: DateTime<Utc>,
 ) -> Option<ProviderHealth> {
-    let resp = tokio::time::timeout(
-        Duration::from_secs(10),
-        client
-            .get(api_url)
-            .header("Accept", "application/json")
-            .header("User-Agent", "ai-usage-monitor/0.1")
-            .send(),
-    )
+    fetch_conditional(client, slot, api_url, now, |bytes| {
+        parse_statuspage_v2_bytes(bytes, default_page_url, now)
+    })
     .await
-    .ok()?
-    .ok()?;
-
-    if !resp.status().is_success() {
-        return None;
-    }
-    let body = resp.text().await.ok()?;
-    parse_statuspage_v2(&body, default_page_url, now)
 }
 
 async fn fetch_gcp_ai_status(client: &Client, now: DateTime<Utc>) -> Option<ProviderHealth> {
-    let resp = tokio::time::timeout(
-        Duration::from_secs(10),
-        client
-            .get(GCP_INCIDENTS_URL)
-            .header("Accept", "application/json")
-            .header("User-Agent", "ai-usage-monitor/0.1")
-            .send(),
-    )
+    fetch_conditional(client, 0, GCP_INCIDENTS_URL, now, |bytes| {
+        parse_gcp_incidents_bytes(bytes, now)
+    })
     .await
-    .ok()?
-    .ok()?;
-
-    if !resp.status().is_success() {
-        return None;
-    }
-    let body = resp.text().await.ok()?;
-    parse_gcp_incidents(&body, now)
 }
 
-/// Parse an Atlassian Statuspage v2 `/api/v2/status.json` payload.
-pub fn parse_statuspage_v2(
-    raw: &str,
+/// Parse an Atlassian Statuspage v2 `/api/v2/status.json` payload directly from bytes.
+pub fn parse_statuspage_v2_bytes(
+    raw: &[u8],
     default_page_url: &str,
     now: DateTime<Utc>,
 ) -> Option<ProviderHealth> {
-    let root: StatuspageV2Root = serde_json::from_str(raw).ok()?;
+    let root: StatuspageV2Root = serde_json::from_slice(raw).ok()?;
     let st = root.status?;
-    let indicator = st.indicator.as_deref().unwrap_or("none").to_lowercase();
-    let level = match indicator.as_str() {
-        "none" | "operational" => IncidentLevel::Operational,
-        "maintenance" | "under_maintenance" => IncidentLevel::Maintenance,
-        "minor" | "degraded_performance" => IncidentLevel::Degraded,
-        "major" | "partial_outage" => IncidentLevel::PartialOutage,
-        "critical" | "major_outage" => IncidentLevel::MajorOutage,
-        _ => IncidentLevel::Degraded,
+    let indicator = st.indicator.as_deref().unwrap_or("none");
+    let level = if indicator.eq_ignore_ascii_case("none")
+        || indicator.eq_ignore_ascii_case("operational")
+    {
+        IncidentLevel::Operational
+    } else if indicator.eq_ignore_ascii_case("maintenance")
+        || indicator.eq_ignore_ascii_case("under_maintenance")
+    {
+        IncidentLevel::Maintenance
+    } else if indicator.eq_ignore_ascii_case("minor")
+        || indicator.eq_ignore_ascii_case("degraded_performance")
+    {
+        IncidentLevel::Degraded
+    } else if indicator.eq_ignore_ascii_case("major")
+        || indicator.eq_ignore_ascii_case("partial_outage")
+    {
+        IncidentLevel::PartialOutage
+    } else if indicator.eq_ignore_ascii_case("critical")
+        || indicator.eq_ignore_ascii_case("major_outage")
+    {
+        IncidentLevel::MajorOutage
+    } else {
+        IncidentLevel::Degraded
     };
     let description = st
         .description
@@ -202,66 +304,120 @@ pub fn parse_statuspage_v2(
     })
 }
 
-/// Parse Google Cloud's `incidents.json` feed, surfacing any active Gemini / Vertex AI incident.
-pub fn parse_gcp_incidents(raw: &str, now: DateTime<Utc>) -> Option<ProviderHealth> {
-    let incidents: Vec<GcpIncident> = serde_json::from_str(raw).ok()?;
+/// Parse an Atlassian Statuspage v2 `/api/v2/status.json` payload.
+#[cfg(test)]
+pub fn parse_statuspage_v2(
+    raw: &str,
+    default_page_url: &str,
+    now: DateTime<Utc>,
+) -> Option<ProviderHealth> {
+    parse_statuspage_v2_bytes(raw.as_bytes(), default_page_url, now)
+}
 
-    let mut worst: Option<(u8, ProviderHealth)> = None;
+/// Streaming `serde::de::Visitor` that scans GCP's multi-megabyte `incidents.json` array in O(1)
+/// memory, retaining only the single worst active Google AI incident instead of allocating a
+/// `Vec<GcpIncident>` for thousands of historical resolved incidents.
+struct WorstActiveGcpSeed {
+    now: DateTime<Utc>,
+}
 
-    for inc in incidents {
-        // Active incidents have no `end` timestamp (or an empty string).
-        if inc
-            .end
-            .as_deref()
-            .is_some_and(|e| !e.trim().is_empty())
-        {
-            continue;
+impl<'de> de::DeserializeSeed<'de> for WorstActiveGcpSeed {
+    type Value = Option<(u8, ProviderHealth)>;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct SeqVisitor {
+            now: DateTime<Utc>,
         }
-        if !is_google_ai_incident(&inc) {
-            continue;
-        }
 
-        let impact = inc
-            .status_impact
-            .as_deref()
-            .or(inc.severity.as_deref())
-            .unwrap_or("")
-            .to_lowercase();
-        let (rank, level) = if impact.contains("outage") || impact.contains("high") {
-            (3u8, IncidentLevel::MajorOutage)
-        } else if impact.contains("disruption") || impact.contains("medium") {
-            (2u8, IncidentLevel::PartialOutage)
-        } else {
-            (1u8, IncidentLevel::Degraded)
-        };
+        impl<'de> Visitor<'de> for SeqVisitor {
+            type Value = Option<(u8, ProviderHealth)>;
 
-        let description = inc
-            .external_desc
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| s.lines().next().unwrap_or(s).to_string())
-            .or_else(|| inc.service_name.clone())
-            .unwrap_or_else(|| "Active Google AI incident".to_string());
-
-        let status_url = match inc.uri.as_deref().map(str::trim) {
-            Some(u) if u.starts_with("http") => u.to_string(),
-            Some(u) if !u.is_empty() => {
-                format!("{GCP_PAGE_URL}/{}", u.trim_start_matches('/'))
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON array of GCP incidents")
             }
-            _ => GCP_PAGE_URL.to_string(),
-        };
 
-        let candidate = ProviderHealth {
-            level,
-            description,
-            status_url,
-            checked_at: now,
-        };
-        if worst.as_ref().is_none_or(|(r, _)| rank > *r) {
-            worst = Some((rank, candidate));
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let mut worst: Option<(u8, ProviderHealth)> = None;
+                while let Some(inc) = seq.next_element::<GcpIncident>()? {
+                    // Active incidents have no `end` timestamp (or an empty string).
+                    if inc
+                        .end
+                        .as_deref()
+                        .is_some_and(|e| !e.trim().is_empty())
+                    {
+                        continue;
+                    }
+                    if !is_google_ai_incident(&inc) {
+                        continue;
+                    }
+
+                    let impact = inc
+                        .status_impact
+                        .as_deref()
+                        .or(inc.severity.as_deref())
+                        .unwrap_or("");
+                    let (rank, level) = if contains_ascii_icase(impact, "outage")
+                        || contains_ascii_icase(impact, "high")
+                    {
+                        (3u8, IncidentLevel::MajorOutage)
+                    } else if contains_ascii_icase(impact, "disruption")
+                        || contains_ascii_icase(impact, "medium")
+                    {
+                        (2u8, IncidentLevel::PartialOutage)
+                    } else {
+                        (1u8, IncidentLevel::Degraded)
+                    };
+
+                    if worst.as_ref().is_some_and(|(r, _)| rank <= *r) {
+                        continue;
+                    }
+
+                    let description = inc
+                        .external_desc
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.lines().next().unwrap_or(s).to_string())
+                        .or(inc.service_name)
+                        .unwrap_or_else(|| "Active Google AI incident".to_string());
+
+                    let status_url = match inc.uri.as_deref().map(str::trim) {
+                        Some(u) if u.starts_with("http") => u.to_string(),
+                        Some(u) if !u.is_empty() => {
+                            format!("{GCP_PAGE_URL}/{}", u.trim_start_matches('/'))
+                        }
+                        _ => GCP_PAGE_URL.to_string(),
+                    };
+
+                    worst = Some((
+                        rank,
+                        ProviderHealth {
+                            level,
+                            description,
+                            status_url,
+                            checked_at: self.now,
+                        },
+                    ));
+                }
+                Ok(worst)
+            }
         }
+
+        deserializer.deserialize_seq(SeqVisitor { now: self.now })
     }
+}
+
+/// Parse Google Cloud's `incidents.json` feed in streaming O(1) memory, surfacing any active
+/// Gemini / Vertex AI incident.
+pub fn parse_gcp_incidents_bytes(raw: &[u8], now: DateTime<Utc>) -> Option<ProviderHealth> {
+    let mut de = serde_json::Deserializer::from_slice(raw);
+    let worst = de::DeserializeSeed::deserialize(WorstActiveGcpSeed { now }, &mut de).ok()?;
 
     Some(worst.map(|(_, h)| h).unwrap_or(ProviderHealth {
         level: IncidentLevel::Operational,
@@ -271,15 +427,20 @@ pub fn parse_gcp_incidents(raw: &str, now: DateTime<Utc>) -> Option<ProviderHeal
     }))
 }
 
+/// Parse Google Cloud's `incidents.json` feed from a `&str`.
+#[cfg(test)]
+pub fn parse_gcp_incidents(raw: &str, now: DateTime<Utc>) -> Option<ProviderHealth> {
+    parse_gcp_incidents_bytes(raw.as_bytes(), now)
+}
+
 fn is_google_ai_incident(inc: &GcpIncident) -> bool {
     let matches_ai = |text: &str| {
-        let lower = text.to_lowercase();
-        lower.contains("gemini")
-            || lower.contains("vertex ai")
-            || lower.contains("generative ai")
-            || lower.contains("ai studio")
-            || lower.contains("antigravity")
-            || lower.contains("ai platform")
+        contains_ascii_icase(text, "gemini")
+            || contains_ascii_icase(text, "vertex ai")
+            || contains_ascii_icase(text, "generative ai")
+            || contains_ascii_icase(text, "ai studio")
+            || contains_ascii_icase(text, "antigravity")
+            || contains_ascii_icase(text, "ai platform")
     };
 
     if inc.service_name.as_deref().is_some_and(matches_ai) {

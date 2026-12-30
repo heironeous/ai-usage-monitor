@@ -85,6 +85,14 @@ impl ProviderId {
             ProviderId::ChatGpt => "GPT",
         }
     }
+
+    pub fn refresh_tooltip(self) -> &'static str {
+        match self {
+            ProviderId::Antigravity => "Refresh Antigravity only",
+            ProviderId::Claude => "Refresh Claude only",
+            ProviderId::ChatGpt => "Refresh ChatGPT only",
+        }
+    }
 }
 
 impl fmt::Display for ProviderId {
@@ -309,6 +317,32 @@ impl UsageBucket {
             }
         })
     }
+
+    /// Zero-allocation stack-formatted reset line for hot expanded-card render loops.
+    pub fn reset_line_stack(&self, now: DateTime<Utc>, now_local: DateTime<Local>) -> StackStr<64> {
+        let mut out = StackStr::<64>::new();
+        if self.window_inactive {
+            let _ = out.write_str("Starts on next prompt");
+            return out;
+        }
+        let cd = self.countdown_stack(now);
+        if let Some(utc) = self.resets_at {
+            let local: DateTime<Local> = utc.with_timezone(&Local);
+            if local.date_naive() == now_local.date_naive() {
+                let _ = write!(out, "Resets {} · {}", cd.as_str(), local.format("Today %H:%M"));
+            } else {
+                let _ = write!(
+                    out,
+                    "Resets {} · {}",
+                    cd.as_str(),
+                    local.format("%a %b %d %H:%M")
+                );
+            }
+        } else {
+            let _ = write!(out, "Reset: {}", cd.as_str());
+        }
+        out
+    }
 }
 
 /// Optional credit/overage summary when a plan reports extra credits.
@@ -332,7 +366,9 @@ pub struct ResetCreditsInfo {
 }
 
 impl ResetCreditsInfo {
-    pub fn summary_text(&self, now: DateTime<Utc>) -> String {
+    /// Zero-allocation stack-formatted summary for hot render loops.
+    pub fn summary_stack(&self, now: DateTime<Utc>) -> StackStr<48> {
+        let mut out = StackStr::<48>::new();
         let noun = if self.available_count == 1 {
             "reset"
         } else {
@@ -343,17 +379,36 @@ impl ResetCreditsInfo {
             if secs > 0 {
                 let days = secs / 86_400;
                 let hours = (secs % 86_400) / 3_600;
-                let exp_str = if days > 0 {
-                    format!("{days}d {hours}h")
+                if days > 0 {
+                    let _ = write!(
+                        out,
+                        "{} {noun} banked · next exp {days}d {hours}h",
+                        self.available_count
+                    );
                 } else if hours > 0 {
-                    format!("{hours}h")
+                    let _ = write!(
+                        out,
+                        "{} {noun} banked · next exp {hours}h",
+                        self.available_count
+                    );
                 } else {
-                    format!("{}m", (secs / 60).max(1))
-                };
-                return format!("{} {noun} banked · next exp {exp_str}", self.available_count);
+                    let mins = (secs / 60).max(1);
+                    let _ = write!(
+                        out,
+                        "{} {noun} banked · next exp {mins}m",
+                        self.available_count
+                    );
+                }
+                return out;
             }
         }
-        format!("{} {noun} banked", self.available_count)
+        let _ = write!(out, "{} {noun} banked", self.available_count);
+        out
+    }
+
+    #[cfg(test)]
+    pub fn summary_text(&self, now: DateTime<Utc>) -> String {
+        self.summary_stack(now).as_str().to_string()
     }
 }
 
@@ -478,17 +533,17 @@ impl ProviderSnapshot {
     }
 }
 
-/// Soonest active quota reset across connected providers.
-#[derive(Debug, Clone)]
-pub struct NextRefillInfo {
+/// Soonest active quota reset across connected providers (borrows labels with zero heap clones).
+#[derive(Debug, Clone, Copy)]
+pub struct NextRefillInfo<'a> {
     pub provider: ProviderId,
-    pub bucket_label: String,
-    pub window_short: String,
+    pub bucket_label: &'a str,
+    pub window_short: &'a str,
     pub resets_at: DateTime<Utc>,
     pub remaining_percent: f64,
 }
 
-impl NextRefillInfo {
+impl NextRefillInfo<'_> {
     pub fn countdown_stack(&self, now: DateTime<Utc>) -> StackStr<20> {
         let mut out = StackStr::<20>::new();
         let total_secs = self.resets_at.signed_duration_since(now).num_seconds();
@@ -636,8 +691,8 @@ impl DashboardState {
     }
 
     /// Find the soonest active non-full bucket reset across all enabled, connected providers.
-    pub fn next_refill(&self, now: DateTime<Utc>) -> Option<NextRefillInfo> {
-        let mut soonest: Option<NextRefillInfo> = None;
+    pub fn next_refill(&self, now: DateTime<Utc>) -> Option<NextRefillInfo<'_>> {
+        let mut soonest: Option<NextRefillInfo<'_>> = None;
 
         for p in &self.providers {
             if matches!(
@@ -662,8 +717,8 @@ impl DashboardState {
                 {
                     soonest = Some(NextRefillInfo {
                         provider: p.provider,
-                        bucket_label: b.label.clone(),
-                        window_short: b.window.short_label().to_string(),
+                        bucket_label: b.label.as_str(),
+                        window_short: b.window.short_label(),
                         resets_at: reset,
                         remaining_percent: b.remaining_percent,
                     });

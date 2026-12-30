@@ -80,6 +80,8 @@ pub struct TrayController {
     check_tx: mpsc::Sender<TrayCheckState>,
     #[cfg(target_os = "windows")]
     thread_id: Arc<AtomicU32>,
+    #[cfg(target_os = "linux")]
+    linux_task: Option<LinuxTrayTask>,
     available: Arc<AtomicBool>,
     last_check_state: TrayCheckState,
     pub action_rx: mpsc::Receiver<TrayAction>,
@@ -87,7 +89,55 @@ pub struct TrayController {
     pub update_sender: TrayUpdateSender,
 }
 
+#[cfg(target_os = "linux")]
+pub struct LinuxTrayTask {
+    initial_checks: TrayCheckState,
+    action_tx: mpsc::Sender<TrayAction>,
+    repaint: Arc<SharedRepaintHandle>,
+    available: Arc<AtomicBool>,
+    check_rx: tokio::sync::mpsc::UnboundedReceiver<TrayCheckState>,
+    update_rx: tokio::sync::mpsc::UnboundedReceiver<TrayUpdate>,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxTrayTask {
+    /// Run the D-Bus StatusNotifierItem loop directly inside an existing Tokio runtime
+    /// (shares the background poller thread so zero extra OS threads or reactors are created).
+    pub async fn run(self) {
+        linux_tray::run(
+            self.initial_checks,
+            self.action_tx,
+            self.repaint,
+            self.available,
+            self.check_rx,
+            self.update_rx,
+        )
+        .await;
+    }
+
+    /// Fallback for preview/demo runs that don't start the background poller runtime.
+    pub fn spawn_standalone_thread(self) {
+        let _ = std::thread::Builder::new()
+            .name("linux-tray".to_string())
+            .stack_size(512 * 1024)
+            .spawn(move || {
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    log::warn!("Could not start async runtime for Linux system tray");
+                    return;
+                };
+                rt.block_on(self.run());
+            });
+    }
+}
+
 impl TrayController {
+    #[cfg(target_os = "linux")]
+    pub fn take_linux_tray_task(&mut self) -> Option<LinuxTrayTask> {
+        self.linux_task.take()
+    }
     /// Returns true if a desktop system tray host is currently active and showing our icon.
     /// On Linux this updates dynamically as `org.kde.StatusNotifierWatcher` comes online/offline
     /// (e.g. KDE Plasma, XFCE, Waybar, or GNOME with the AppIndicator extension).
@@ -289,17 +339,18 @@ pub fn init_tray(
         let (update_tx, update_rx) = tokio::sync::mpsc::unbounded_channel::<TrayUpdate>();
         let available = Arc::new(AtomicBool::new(false));
 
-        linux_tray::spawn(
+        let linux_task = LinuxTrayTask {
             initial_checks,
-            action_tx.clone(),
+            action_tx: action_tx.clone(),
             repaint,
-            available.clone(),
+            available: available.clone(),
             check_rx,
             update_rx,
-        );
+        };
 
         TrayController {
             check_tx,
+            linux_task: Some(linux_task),
             available,
             last_check_state: initial_checks,
             action_rx,
@@ -523,13 +574,13 @@ mod linux_tray {
         }
 
         fn watcher_online(&self) {
-            tracing::info!("Linux system tray (StatusNotifierWatcher) connected");
+            log::info!("Linux system tray (StatusNotifierWatcher) connected");
             self.available.store(true, Ordering::Release);
             self.repaint.request_repaint();
         }
 
         fn watcher_offline(&self, reason: ksni::OfflineReason) -> bool {
-            tracing::info!("Linux system tray host not active ({reason:?}); waiting for one");
+            log::info!("Linux system tray host not active ({reason:?}); waiting for one");
             self.went_offline.store(true, Ordering::Release);
             self.available.store(false, Ordering::Release);
             self.repaint.request_repaint();
@@ -557,7 +608,7 @@ mod linux_tray {
         }
     }
 
-    pub fn spawn(
+    pub async fn run(
         initial_checks: TrayCheckState,
         action_tx: mpsc::Sender<TrayAction>,
         repaint: Arc<SharedRepaintHandle>,
@@ -565,120 +616,105 @@ mod linux_tray {
         mut check_rx: UnboundedReceiver<TrayCheckState>,
         mut update_rx: UnboundedReceiver<TrayUpdate>,
     ) {
-        let _ = std::thread::Builder::new()
-            .name("linux-tray".to_string())
-            .stack_size(512 * 1024)
-            .spawn(move || {
-                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                else {
-                    tracing::warn!("Could not start async runtime for Linux system tray");
-                    return;
-                };
+        let initial_sig = compute_icon_signature(&[None, None, None], false);
+        let went_offline = Arc::new(AtomicBool::new(false));
+        let tray = LinuxTray::new(
+            initial_checks,
+            initial_sig,
+            action_tx.clone(),
+            repaint.clone(),
+            available.clone(),
+            went_offline.clone(),
+        );
 
-                rt.block_on(async move {
-                    let initial_sig = compute_icon_signature(&[None, None, None], false);
-                    let went_offline = Arc::new(AtomicBool::new(false));
-                    let tray = LinuxTray::new(
-                        initial_checks,
-                        initial_sig,
-                        action_tx.clone(),
-                        repaint.clone(),
-                        available.clone(),
-                        went_offline.clone(),
-                    );
-
-                    // Try standard SNI registration first; fall back to disabling well-known bus
-                    // name ownership for sandboxed environments (e.g. Flatpak).
-                    let handle = match tray.assume_sni_available(true).spawn().await {
-                        Ok(h) => h,
-                        Err(first_err) => {
-                            went_offline.store(false, Ordering::Release);
-                            let retry_tray = LinuxTray::new(
-                                initial_checks,
-                                initial_sig,
-                                action_tx,
-                                repaint.clone(),
-                                available.clone(),
-                                went_offline.clone(),
-                            );
-                            match retry_tray
-                                .disable_dbus_name(true)
-                                .assume_sni_available(true)
-                                .spawn()
-                                .await
-                            {
-                                Ok(h) => h,
-                                Err(err) => {
-                                    tracing::info!(
-                                        "Linux system tray unavailable ({first_err}; retry: {err})"
-                                    );
-                                    available.store(false, Ordering::Release);
-                                    repaint.request_repaint();
-                                    return;
-                                }
-                            }
-                        }
-                    };
-
-                    if !went_offline.load(Ordering::Acquire) {
-                        tracing::info!("Linux system tray (StatusNotifierItem) active");
-                        available.store(true, Ordering::Release);
+        // Try standard SNI registration first; fall back to disabling well-known bus
+        // name ownership for sandboxed environments (e.g. Flatpak).
+        let handle = match tray.assume_sni_available(true).spawn().await {
+            Ok(h) => h,
+            Err(first_err) => {
+                went_offline.store(false, Ordering::Release);
+                let retry_tray = LinuxTray::new(
+                    initial_checks,
+                    initial_sig,
+                    action_tx,
+                    repaint.clone(),
+                    available.clone(),
+                    went_offline.clone(),
+                );
+                match retry_tray
+                    .disable_dbus_name(true)
+                    .assume_sni_available(true)
+                    .spawn()
+                    .await
+                {
+                    Ok(h) => h,
+                    Err(err) => {
+                        log::info!(
+                            "Linux system tray unavailable ({first_err}; retry: {err})"
+                        );
+                        available.store(false, Ordering::Release);
                         repaint.request_repaint();
+                        return;
                     }
+                }
+            }
+        };
 
-                    let mut last_tooltip = String::new();
-                    let mut last_sig = Some(initial_sig);
+        if !went_offline.load(Ordering::Acquire) {
+            log::info!("Linux system tray (StatusNotifierItem) active");
+            available.store(true, Ordering::Release);
+            repaint.request_repaint();
+        }
 
-                    // Zero-polling async event loop: blocks until a checkmark or usage update arrives.
-                    loop {
-                        tokio::select! {
-                            maybe_check = check_rx.recv() => {
-                                let Some(mut latest) = maybe_check else { break; };
-                                while let Ok(next) = check_rx.try_recv() {
-                                    latest = next;
-                                }
-                                let _ = handle.update(move |t| {
-                                    t.checks = latest;
-                                }).await;
-                            }
-                            maybe_upd = update_rx.recv() => {
-                                let Some(mut latest) = maybe_upd else { break; };
-                                while let Ok(next) = update_rx.try_recv() {
-                                    latest = next;
-                                }
-                                let sig = compute_icon_signature(&latest.levels, latest.low_alert);
-                                let tooltip_changed = latest.tooltip != last_tooltip;
-                                let icon_changed = last_sig != Some(sig);
-                                if !tooltip_changed && !icon_changed {
-                                    continue;
-                                }
-                                let next_tooltip = if tooltip_changed {
-                                    last_tooltip = latest.tooltip.clone();
-                                    Some(latest.tooltip)
-                                } else {
-                                    None
-                                };
-                                let next_icon = if icon_changed {
-                                    last_sig = Some(sig);
-                                    Some(render_ksni_icon_from_sig(sig))
-                                } else {
-                                    None
-                                };
-                                let _ = handle.update(move |t| {
-                                    if let Some(tip) = next_tooltip {
-                                        t.set_tooltip(&tip);
-                                    }
-                                    if let Some(icon) = next_icon {
-                                        t.icon = icon;
-                                    }
-                                }).await;
-                            }
+        let mut last_tooltip = String::new();
+        let mut last_sig = Some(initial_sig);
+
+        // Zero-polling async event loop: blocks until a checkmark or usage update arrives.
+        loop {
+            tokio::select! {
+                maybe_check = check_rx.recv() => {
+                    let Some(mut latest) = maybe_check else { break; };
+                    while let Ok(next) = check_rx.try_recv() {
+                        latest = next;
+                    }
+                    let _ = handle.update(move |t| {
+                        t.checks = latest;
+                    }).await;
+                }
+                maybe_upd = update_rx.recv() => {
+                    let Some(mut latest) = maybe_upd else { break; };
+                    while let Ok(next) = update_rx.try_recv() {
+                        latest = next;
+                    }
+                    let sig = compute_icon_signature(&latest.levels, latest.low_alert);
+                    let tooltip_changed = latest.tooltip != last_tooltip;
+                    let icon_changed = last_sig != Some(sig);
+                    if !tooltip_changed && !icon_changed {
+                        continue;
+                    }
+                    let next_tooltip = if tooltip_changed {
+                        last_tooltip = latest.tooltip.clone();
+                        Some(latest.tooltip)
+                    } else {
+                        None
+                    };
+                    let next_icon = if icon_changed {
+                        last_sig = Some(sig);
+                        Some(render_ksni_icon_from_sig(sig))
+                    } else {
+                        None
+                    };
+                    let _ = handle.update(move |t| {
+                        if let Some(tip) = next_tooltip {
+                            t.set_tooltip(&tip);
                         }
-                    }
-                });
-            });
+                        if let Some(icon) = next_icon {
+                            t.icon = icon;
+                        }
+                    }).await;
+                }
+            }
+        }
     }
 }
 
@@ -1032,7 +1068,7 @@ fn render_rgba_from_sig(sig: IconSignature) -> Vec<u8> {
 
 /// Render a crisp 64×64 RGBA application icon for the OS window (`_NET_WM_ICON` on X11,
 /// taskbar/Alt-Tab icon on Windows) matching the 3-bar rounded glass tile design.
-pub fn default_window_icon() -> egui::IconData {
+pub fn default_window_icon() -> eframe::egui::IconData {
     const W: usize = 64;
     const H: usize = 64;
     let mut rgba = vec![0u8; W * H * 4];
@@ -1083,7 +1119,7 @@ pub fn default_window_icon() -> egui::IconData {
         }
     }
 
-    egui::IconData {
+    eframe::egui::IconData {
         rgba,
         width: W as u32,
         height: H as u32,

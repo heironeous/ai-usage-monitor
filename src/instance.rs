@@ -48,7 +48,7 @@ pub fn acquire_or_notify(cmd: IpcCommand) -> InstanceLock {
                 InstanceLock::SecondaryNotified
             }
             Err(_) => {
-                tracing::warn!("Single-instance port {INSTANCE_ADDR} unavailable: {err}");
+                log::warn!("Single-instance port {INSTANCE_ADDR} unavailable: {err}");
                 InstanceLock::Unavailable
             }
         },

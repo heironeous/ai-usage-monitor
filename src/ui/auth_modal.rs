@@ -3,7 +3,7 @@ use crate::models::ProviderId;
 use crate::poller::PollerCommand;
 use crate::ui::icons;
 use crate::ui::{provider_accent_color, theme_palette, ActiveView, UsageMonitorApp};
-use egui::{Color32, CornerRadius, Stroke};
+use eframe::egui::{self, Color32, CornerRadius, Stroke};
 
 pub fn render(
     app: &mut UsageMonitorApp,

@@ -5,17 +5,23 @@ use crate::models::{
     mutate_dashboard_state, read_dashboard_snapshot, DashboardState, ProviderId, ProviderSnapshot,
     ProviderStatus, SharedDashboardState,
 };
+use crate::net;
 use crate::notify::{self, AlertTracker};
 use crate::providers;
 use crate::status;
 use crate::telemetry;
+#[cfg(target_os = "linux")]
+use crate::tray::LinuxTrayTask;
 use crate::tray::{TrayAction, TrayUpdate, TrayUpdateSender};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use eframe::egui;
 use reqwest::Client;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::net::TcpListener;
 #[cfg(target_os = "windows")]
 use std::sync::atomic::AtomicIsize;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -154,8 +160,10 @@ impl SharedRepaintHandle {
     }
 }
 
-/// Spawn a single lightweight current-thread Tokio runtime (512 KB stack) driving both the
-/// background polling loop and the single-instance wakeup listener concurrently.
+/// Spawn a single lightweight current-thread Tokio runtime (512 KB stack) driving the
+/// background polling loop, single-instance wakeup listener, and (on Linux) the D-Bus system tray
+/// concurrently on one OS thread.
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_background_runtime(
     initial_config: AppConfig,
     state: SharedDashboardState,
@@ -163,6 +171,7 @@ pub fn spawn_background_runtime(
     tray_update_tx: TrayUpdateSender,
     instance_listener: Option<TcpListener>,
     tray_action_tx: std::sync::mpsc::Sender<TrayAction>,
+    #[cfg(target_os = "linux")] linux_tray_task: Option<LinuxTrayTask>,
 ) -> (
     mpsc::UnboundedSender<PollerCommand>,
     std::sync::mpsc::Receiver<AuthFeedback>,
@@ -170,14 +179,7 @@ pub fn spawn_background_runtime(
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<PollerCommand>();
     let (feedback_tx, feedback_rx) = std::sync::mpsc::channel::<AuthFeedback>();
 
-    let http_client = Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(20))
-        .pool_idle_timeout(Duration::from_secs(90))
-        .pool_max_idle_per_host(2)
-        .tcp_keepalive(Duration::from_secs(60))
-        .build()
-        .expect("build reqwest client");
+    let http_client = net::build_http_client();
 
     // Immediately hydrate state with cached snapshots and usage history so the HUD isn't blank.
     let cached = config::load_usage_cache();
@@ -210,6 +212,13 @@ pub fn spawn_background_runtime(
                 .expect("create current-thread tokio runtime");
 
             rt.block_on(async move {
+                // Run the Linux D-Bus StatusNotifierItem tray on the same single-threaded runtime
+                // (eliminates an entire extra OS thread, 512 KB stack, and duplicate Tokio reactor).
+                #[cfg(target_os = "linux")]
+                if let Some(tray_task) = linux_tray_task {
+                    tokio::spawn(tray_task.run());
+                }
+
                 // Run the single-instance TCP wakeup listener on the same thread (0 extra OS threads).
                 if let Some(listener) = instance_listener {
                     tokio::spawn(instance::run_wakeup_listener(
@@ -224,6 +233,7 @@ pub fn spawn_background_runtime(
                     state: state.clone(),
                     repaint: repaint.clone(),
                     tray_update_tx: tray_update_tx.clone(),
+                    last_cache_hash: Arc::new(AtomicU64::new(0)),
                 };
                 let mut config = initial_config;
                 let mut interval_secs = config.refresh_interval_secs.clamp(10, 86_400);
@@ -232,10 +242,13 @@ pub fn spawn_background_runtime(
         // Perform initial fetch immediately on startup.
         let mut claude_backoff_until: Option<Instant> = None;
         if config.show_provider_status {
-            refresher.spawn_status_refresh();
+            refresher.spawn_status_refresh(enabled_providers(&config));
         }
         if config.show_local_telemetry {
-            refresher.spawn_telemetry_refresh(config.providers.agy_binary_path.clone());
+            refresher.spawn_telemetry_refresh(
+                config.providers.agy_binary_path.clone(),
+                enabled_providers(&config),
+            );
         }
         refresher.refresh_all(&config, &mut claude_backoff_until, &mut alert_tracker, true).await;
 
@@ -253,13 +266,16 @@ pub fn spawn_background_runtime(
                     if config.show_provider_status
                         && now_wall.signed_duration_since(last_status_poll_wall).num_seconds() >= 180
                     {
-                        refresher.spawn_status_refresh();
+                        refresher.spawn_status_refresh(enabled_providers(&config));
                         last_status_poll_wall = now_wall;
                     }
                     if config.show_local_telemetry
                         && now_wall.signed_duration_since(last_telemetry_poll_wall).num_seconds() >= 20
                     {
-                        refresher.spawn_telemetry_refresh(config.providers.agy_binary_path.clone());
+                        refresher.spawn_telemetry_refresh(
+                            config.providers.agy_binary_path.clone(),
+                            enabled_providers(&config),
+                        );
                         last_telemetry_poll_wall = now_wall;
                     }
                     // Check wall-clock elapsed time so waking from OS sleep/hibernation
@@ -292,11 +308,14 @@ pub fn spawn_background_runtime(
                         PollerCommand::ForceRefresh => {
                             claude_backoff_until = None;
                             if config.show_provider_status {
-                                refresher.spawn_status_refresh();
+                                refresher.spawn_status_refresh(enabled_providers(&config));
                                 last_status_poll_wall = Utc::now();
                             }
                             if config.show_local_telemetry {
-                                refresher.spawn_telemetry_refresh(config.providers.agy_binary_path.clone());
+                                refresher.spawn_telemetry_refresh(
+                                    config.providers.agy_binary_path.clone(),
+                                    enabled_providers(&config),
+                                );
                                 last_telemetry_poll_wall = Utc::now();
                             }
                             refresher.refresh_all(&config, &mut claude_backoff_until, &mut alert_tracker, true).await;
@@ -326,7 +345,7 @@ pub fn spawn_background_runtime(
 
                             if status_toggled {
                                 if config.show_provider_status {
-                                    refresher.spawn_status_refresh();
+                                    refresher.spawn_status_refresh(enabled_providers(&config));
                                     last_status_poll_wall = Utc::now();
                                 } else {
                                     mutate_dashboard_state(&state, |guard| {
@@ -336,7 +355,10 @@ pub fn spawn_background_runtime(
                             }
                             if telemetry_toggled {
                                 if config.show_local_telemetry {
-                                    refresher.spawn_telemetry_refresh(config.providers.agy_binary_path.clone());
+                                    refresher.spawn_telemetry_refresh(
+                                        config.providers.agy_binary_path.clone(),
+                                        enabled_providers(&config),
+                                    );
                                     last_telemetry_poll_wall = Utc::now();
                                 } else {
                                     mutate_dashboard_state(&state, |guard| {
@@ -451,6 +473,15 @@ pub fn spawn_background_runtime(
     (cmd_tx, feedback_rx)
 }
 
+#[inline]
+fn enabled_providers(config: &AppConfig) -> [bool; 3] {
+    [
+        config.providers.antigravity_enabled,
+        config.providers.claude_enabled,
+        config.providers.chatgpt_enabled,
+    ]
+}
+
 /// Everything needed to fetch usage and publish the result to the UI, tray, and disk.
 #[derive(Clone)]
 struct Refresher {
@@ -458,6 +489,7 @@ struct Refresher {
     state: SharedDashboardState,
     repaint: Arc<SharedRepaintHandle>,
     tray_update_tx: TrayUpdateSender,
+    last_cache_hash: Arc<AtomicU64>,
 }
 
 impl Refresher {
@@ -517,29 +549,39 @@ impl Refresher {
     }
 
     /// Fetch public provider status pages asynchronously without delaying usage polls.
-    fn spawn_status_refresh(&self) {
+    fn spawn_status_refresh(&self, enabled: [bool; 3]) {
         let client = self.client.clone();
         let state = self.state.clone();
         let repaint = self.repaint.clone();
         tokio::spawn(async move {
-            let incoming = status::fetch_all(&client).await;
-            mutate_dashboard_state(&state, |guard| {
+            let incoming = status::fetch_all(&client, enabled).await;
+            let changed = mutate_dashboard_state(&state, |guard| {
+                let mut any_changed = false;
                 for (slot, maybe_health) in guard.health.iter_mut().zip(incoming) {
-                    if maybe_health.is_some() {
-                        *slot = maybe_health;
+                    if let Some(h) = maybe_health {
+                        let same = slot.as_ref().is_some_and(|prev| {
+                            prev.level == h.level
+                                && prev.description == h.description
+                                && prev.status_url == h.status_url
+                        });
+                        *slot = Some(h);
+                        any_changed |= !same;
                     }
                 }
+                any_changed
             });
-            repaint.request_repaint();
+            if changed {
+                repaint.request_repaint();
+            }
         });
     }
 
     /// Collect local CLI telemetry (tokens, cache %, context %, active agents) without blocking polls.
-    fn spawn_telemetry_refresh(&self, custom_agy_binary: Option<String>) {
+    fn spawn_telemetry_refresh(&self, custom_agy_binary: Option<String>, enabled: [bool; 3]) {
         let state = self.state.clone();
         let repaint = self.repaint.clone();
         tokio::spawn(async move {
-            let incoming = telemetry::collect_all(custom_agy_binary).await;
+            let incoming = telemetry::collect_all(custom_agy_binary, enabled).await;
             let changed = mutate_dashboard_state(&state, |guard| {
                 if guard.telemetry != incoming {
                     guard.telemetry = incoming;
@@ -615,27 +657,74 @@ impl Refresher {
                 notify::send_desktop_notification(ev);
             }
         }
-        persist_in_background(snap, hist_dirty);
+        let cache_hash = cache_fingerprint(&snap.providers);
+        let save_cache = cache_hash != 0
+            && self.last_cache_hash.swap(cache_hash, Ordering::Relaxed) != cache_hash;
+        if save_cache || hist_dirty {
+            persist_in_background(snap, save_cache, hist_dirty);
+        }
         self.tray_update_tx.send(tray_update);
         self.repaint.request_repaint();
     }
 }
 
-/// Pause scheduled Claude polling for 5 minutes after an HTTP 429; any non-error clears the pause.
+/// Pause scheduled Claude polling after HTTP 429 (honoring `Retry-After` if set, default 5m);
+/// any non-error clears the pause.
 fn update_claude_backoff(snap: &mut ProviderSnapshot, backoff_until: &mut Option<Instant>) {
     if snap.provider != ProviderId::Claude {
         return;
     }
     match &snap.status {
         ProviderStatus::Error(msg) if msg.contains("429") => {
-            *backoff_until = Some(Instant::now() + Duration::from_secs(300));
-            snap.backoff_until = Some(Utc::now() + ChronoDuration::seconds(300));
+            let secs = snap
+                .backoff_until
+                .map(|until| until.signed_duration_since(Utc::now()).num_seconds().clamp(30, 900) as u64)
+                .unwrap_or(300);
+            *backoff_until = Some(Instant::now() + Duration::from_secs(secs));
+            if snap.backoff_until.is_none() {
+                snap.backoff_until = Some(Utc::now() + ChronoDuration::seconds(secs as i64));
+            }
         }
         ProviderStatus::Error(_) => {}
         _ => {
             *backoff_until = None;
             snap.backoff_until = None;
         }
+    }
+}
+
+/// Compute a lightweight fingerprint over cacheable provider bucket/plan/credit values so we
+/// avoid redundant atomic `fsync` writes to `cache.json` when usage numbers haven't changed.
+fn cache_fingerprint(snapshots: &[ProviderSnapshot]) -> u64 {
+    let mut h = DefaultHasher::new();
+    let mut any = false;
+    for s in snapshots {
+        if s.buckets.is_empty() || s.is_demo() {
+            continue;
+        }
+        any = true;
+        s.provider.index().hash(&mut h);
+        s.plan_name.hash(&mut h);
+        s.is_throttled.hash(&mut h);
+        for b in &s.buckets {
+            b.label.hash(&mut h);
+            ((b.remaining_percent * 10.0).round() as i32).hash(&mut h);
+            b.resets_at.map(|t| t.timestamp()).hash(&mut h);
+            b.window_inactive.hash(&mut h);
+        }
+        if let Some(c) = &s.credits {
+            c.detail.hash(&mut h);
+            c.is_overage.hash(&mut h);
+        }
+        if let Some(rc) = &s.reset_credits {
+            rc.available_count.hash(&mut h);
+            rc.next_expires_at.map(|t| t.timestamp()).hash(&mut h);
+        }
+    }
+    if any {
+        h.finish().max(1)
+    } else {
+        0
     }
 }
 
@@ -664,9 +753,11 @@ fn find_just_reset_provider(state: &SharedDashboardState, now: DateTime<Utc>) ->
 }
 
 /// Offload JSON serialization & disk writes onto a blocking task with zero deep-cloning of state.
-fn persist_in_background(snapshot: Arc<DashboardState>, save_history: bool) {
+fn persist_in_background(snapshot: Arc<DashboardState>, save_cache: bool, save_history: bool) {
     tokio::task::spawn_blocking(move || {
-        let _ = config::save_usage_cache(&snapshot.providers);
+        if save_cache {
+            let _ = config::save_usage_cache(&snapshot.providers);
+        }
         if save_history {
             let _ = config::save_usage_history(&snapshot.history);
         }

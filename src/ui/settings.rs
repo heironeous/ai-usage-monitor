@@ -1,13 +1,18 @@
 use crate::config::OverlayTheme;
-use crate::models::{read_dashboard_snapshot, ProviderId, ProviderStatus};
+use crate::models::{DashboardState, ProviderId, ProviderStatus};
 use crate::poller::PollerCommand;
 use crate::ui::icons;
 use crate::ui::{
     provider_accent_color, theme_palette, ActiveView, ScreenCorner, ThemePalette, UsageMonitorApp,
 };
-use egui::{Color32, CornerRadius, Stroke};
+use eframe::egui::{self, Color32, CornerRadius, Stroke};
 
-pub fn render(app: &mut UsageMonitorApp, ctx: &egui::Context, ui: &mut egui::Ui) {
+pub fn render(
+    app: &mut UsageMonitorApp,
+    snapshot: &DashboardState,
+    ctx: &egui::Context,
+    ui: &mut egui::Ui,
+) {
     let mut changed = false;
     let mut open_auth: Option<ProviderId> = None;
     let mut snap_target: Option<ScreenCorner> = None;
@@ -308,8 +313,6 @@ pub fn render(app: &mut UsageMonitorApp, ctx: &egui::Context, ui: &mut egui::Ui)
 
             ui.add_space(7.0);
             section_heading(ui, "Subscriptions & Authentication", palette);
-
-            let snapshot = read_dashboard_snapshot(&app.state);
 
             for provider in ProviderId::ALL {
                 let enabled = match provider {

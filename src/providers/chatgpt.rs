@@ -3,6 +3,7 @@ use crate::models::{
     AuthSource, CreditsInfo, ProviderId, ProviderSnapshot, ProviderStatus, ResetCreditsInfo,
     UsageBucket, WindowKind,
 };
+use crate::net::{self, MAX_API_BODY_BYTES};
 use crate::providers::truncate;
 use chrono::{DateTime, Duration, Utc};
 use reqwest::{Client, StatusCode};
@@ -118,7 +119,9 @@ pub async fn fetch(client: &Client) -> ProviderSnapshot {
 
         let status = resp.status();
         if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
-            let body = resp.text().await.unwrap_or_default();
+            let body = net::read_response_text(resp, MAX_API_BODY_BYTES)
+                .await
+                .unwrap_or_default();
             let msg = if body.trim().is_empty() {
                 format!("ChatGPT session expired ({status}). Please sign in again via browser.")
             } else {
@@ -139,19 +142,21 @@ pub async fn fetch(client: &Client) -> ProviderSnapshot {
         }
 
         if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
+            let body = net::read_response_text(resp, MAX_API_BODY_BYTES)
+                .await
+                .unwrap_or_default();
             return error_snapshot(
                 creds.source,
                 format!("ChatGPT API error ({status}): {}", truncate(&body, 160)),
             );
         }
 
-        let body = match resp.text().await {
+        let body = match net::read_response_bytes(resp, MAX_API_BODY_BYTES).await {
             Ok(b) => b,
             Err(err) => return error_snapshot(creds.source, format!("Read ChatGPT body failed: {err}")),
         };
 
-        return match parse_chatgpt_usage_json(&body, creds.source.clone(), creds.record.account_label) {
+        return match parse_chatgpt_usage_bytes(&body, creds.source.clone(), creds.record.account_label) {
             Ok(snap) => snap,
             Err(err) => error_snapshot(creds.source, err),
         };
@@ -179,12 +184,12 @@ async fn send_usage_request(
     req.send().await
 }
 
-pub fn parse_chatgpt_usage_json(
-    raw: &str,
+pub fn parse_chatgpt_usage_bytes(
+    raw: &[u8],
     source: AuthSource,
     fallback_email: Option<String>,
 ) -> Result<ProviderSnapshot, String> {
-    let data: ChatGptUsageResponse = serde_json::from_str(raw)
+    let data: ChatGptUsageResponse = serde_json::from_slice(raw)
         .map_err(|e| format!("Failed to parse ChatGPT usage JSON: {e}"))?;
 
     let now = Utc::now();
@@ -339,6 +344,15 @@ pub fn parse_chatgpt_usage_json(
         last_updated: Some(now),
         last_error: None,
     })
+}
+
+#[cfg(test)]
+pub fn parse_chatgpt_usage_json(
+    raw: &str,
+    source: AuthSource,
+    fallback_email: Option<String>,
+) -> Result<ProviderSnapshot, String> {
+    parse_chatgpt_usage_bytes(raw.as_bytes(), source, fallback_email)
 }
 
 fn parse_flexible_timestamp(val: &serde_json::Value) -> Option<DateTime<Utc>> {

@@ -1,5 +1,5 @@
 use crate::models::ProviderId;
-use egui::{pos2, vec2, Color32, CornerRadius, Pos2, Rect, Response, Sense, Stroke, Ui};
+use eframe::egui::{self, pos2, vec2, Color32, CornerRadius, Pos2, Rect, Response, Sense, Stroke, Ui};
 use std::f32::consts::TAU;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -194,25 +194,15 @@ pub fn paint_provider_emblem(ui: &mut Ui, provider: ProviderId, size: f32, accen
             painter.circle_filled(c, (size * 0.08).max(1.1), accent);
         }
         ProviderId::ChatGpt => {
-            // Geometric 6-vertex hexagon ring with inner aperture (OpenAI motif)
+            // Geometric 6-vertex hexagon ring rendered as ONE closed polyline shape (crisp joins)
             let hex_stroke = Stroke::new((size * 0.085).max(1.15), accent);
             let outer = s * 1.05;
-            let mut prev = None;
-            let mut first = None;
+            let mut pts = Vec::with_capacity(6);
             for i in 0..6 {
                 let a = (i as f32) * (TAU / 6.0) - TAU / 12.0;
-                let pt = pos2(c.x + outer * a.cos(), c.y + outer * a.sin());
-                if first.is_none() {
-                    first = Some(pt);
-                }
-                if let Some(p0) = prev {
-                    painter.line_segment([p0, pt], hex_stroke);
-                }
-                prev = Some(pt);
+                pts.push(pos2(c.x + outer * a.cos(), c.y + outer * a.sin()));
             }
-            if let (Some(p0), Some(p1)) = (prev, first) {
-                painter.line_segment([p0, p1], hex_stroke);
-            }
+            painter.add(egui::Shape::closed_line(pts, hex_stroke));
             painter.circle_stroke(c, s * 0.42, Stroke::new(1.0_f32, accent));
         }
     }
@@ -312,14 +302,11 @@ fn draw_arc(
     steps: usize,
     stroke: Stroke,
 ) {
-    let mut prev: Option<Pos2> = None;
+    let mut pts = Vec::with_capacity(steps + 1);
     for i in 0..=steps {
         let t = i as f32 / steps as f32;
         let a = start_angle + (end_angle - start_angle) * t;
-        let pt = pos2(center.x + radius * a.cos(), center.y + radius * a.sin());
-        if let Some(p0) = prev {
-            painter.line_segment([p0, pt], stroke);
-        }
-        prev = Some(pt);
+        pts.push(pos2(center.x + radius * a.cos(), center.y + radius * a.sin()));
     }
+    painter.add(egui::Shape::line(pts, stroke));
 }
